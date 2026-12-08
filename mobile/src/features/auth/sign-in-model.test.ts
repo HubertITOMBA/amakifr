@@ -4,18 +4,37 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   AMAKI_BRAND_LOGO_SIZE,
+  AMAKI_BRAND_LOGO_SIZE_COMPACT,
   INITIAL_PASSWORD_VISIBLE,
+  LOGIN_BOTTOM_SAFE_FLOOR,
+  LOGIN_COMPACT_FONT_SCALE_THRESHOLD,
+  LOGIN_EMAIL_PLACEHOLDER,
+  LOGIN_EYE_ICON_VISUAL_SIZE,
   LOGIN_HEADER_CONTENT_GAP,
   LOGIN_HEADER_STATUS_INSET_FLOOR,
   LOGIN_HEADER_VISUAL_BODY,
+  LOGIN_HEADER_VISUAL_BODY_COMPACT,
+  LOGIN_HIT_SIZE,
+  LOGIN_KEYBOARD_SCROLL_EXTRA,
   LOGIN_LOGO_ELEVATION,
   LOGIN_LOGO_FRAME_PADDING,
+  LOGIN_LOGO_FRAME_PADDING_COMPACT,
   LOGIN_LOGO_FRAME_RADIUS,
   LOGIN_LOGO_SHADOW,
   LOGIN_LOGO_WRAP_MARGIN_TOP,
   MOBILE_FORGOT_PASSWORD_ROUTE,
+  isLoginKeyboardCompact,
+  isLoginLayoutCompact,
+  loginAndroidKeyboardFormInset,
+  loginBrandLogoSize,
+  loginEyeIconVisualSize,
   loginHeaderContentPaddingTop,
   loginHeaderMinHeight,
+  loginHeaderVisualBody,
+  loginLogoWrapMarginTop,
+  loginScrollPaddingBottom,
+  loginShellPaddingBottom,
+  loginWindowAlreadyResizedForKeyboard,
   nextPasswordVisible,
   passwordVisibilityToggleLabel,
   resolveLoginStatusInset,
@@ -75,6 +94,36 @@ describe("mot de passe oublié — audit mobile", () => {
     const files = walk(appDir).map((f) => f.toLowerCase());
     expect(files.some((f) => f.endsWith("forgot-password.tsx"))).toBe(true);
   });
+
+  it("champ e-mail sans placeholder d’exemple", () => {
+    const src = readFileSync(join(srcDir, "../../app/forgot-password.tsx"), "utf8");
+    expect(src).not.toMatch(/vous@exemple\.com/);
+    expect(src).not.toMatch(/placeholder="[^"]*@/);
+    expect(src).toMatch(/accessibilityLabel="E-mail"/);
+  });
+
+  it("titre Mot de passe oublié multiligne sans troncature forcée", () => {
+    const src = readFileSync(join(srcDir, "../../app/forgot-password.tsx"), "utf8");
+    expect(src).toMatch(/titleNumberOfLines=\{2\}/);
+    expect(src).toMatch(/headerVisualBodyForMultilineTitle/);
+    expect(src).toMatch(/visualBody=\{headerVisualBody\}/);
+    expect(src).not.toMatch(/allowFontScaling=\{false\}/);
+    expect(src).not.toMatch(/maxFontSizeMultiplier/);
+    expect(src).not.toMatch(/ellipsizeMode/);
+  });
+
+  it("forgot-password : inset Android + dismissMode none (même mécanisme login)", () => {
+    const src = readFileSync(join(srcDir, "../../app/forgot-password.tsx"), "utf8");
+    expect(src).toMatch(/loginAndroidKeyboardFormInset/);
+    expect(src).toMatch(/loginWindowAlreadyResizedForKeyboard/);
+    expect(src).toMatch(/loginScrollPaddingBottom/);
+    expect(src).toMatch(/marginBottom:\s*androidFormInset/);
+    expect(src).toMatch(/keyboardDismissMode="none"/);
+    expect(src).toMatch(/keyboardShouldPersistTaps="handled"/);
+    expect(src).toMatch(/Keyboard\.addListener/);
+    expect(src).not.toMatch(/Keyboard\.dismiss\(/);
+    expect(src).not.toMatch(/\[login-a11y\]/);
+  });
 });
 
 describe("logo marque 168×168 partagé", () => {
@@ -82,10 +131,11 @@ describe("logo marque 168×168 partagé", () => {
     expect(AMAKI_BRAND_LOGO_SIZE).toBe(168);
   });
 
-  it("cadre login : padding / rayon / ombre / marge", () => {
+  it("cadre login : padding / rayon / ombre / écart positif", () => {
     expect(LOGIN_LOGO_FRAME_PADDING).toBe(10);
     expect(LOGIN_LOGO_FRAME_RADIUS).toBe(16);
-    expect(LOGIN_LOGO_WRAP_MARGIN_TOP).toBe(-48);
+    expect(LOGIN_LOGO_WRAP_MARGIN_TOP).toBe(12);
+    expect(LOGIN_LOGO_WRAP_MARGIN_TOP).toBeGreaterThanOrEqual(0);
     expect(LOGIN_LOGO_ELEVATION).toBe(8);
     expect(LOGIN_LOGO_SHADOW).toEqual({
       shadowColor: "#0f172a",
@@ -131,17 +181,17 @@ describe("LoginPage — header edge-to-edge + texte sous safe area", () => {
     expect(loginHeaderMinHeight(36)).toBe(132);
   });
 
-  it("pas de SafeAreaView ; inset uniquement sur brandBlock ; dégradé à y=0", () => {
+  it("pas de SafeAreaView ; inset sur headerRow ; dégradé à y=0", () => {
     expect(source).not.toMatch(/import\s*\{[^}]*SafeAreaView/);
     expect(source).not.toMatch(/<SafeAreaView\b/);
-    /** Jamais de marge globale négative : le contenu part déjà de y=0. */
     expect(source).not.toMatch(/marginTop:\s*-statusInset/);
     expect(source).not.toMatch(/marginTop:\s*-\s*insets\.top/);
     expect(source).toMatch(/resolveLoginStatusInset/);
     expect(source).toMatch(/loginHeaderContentPaddingTop/);
     expect(source).toMatch(/AmakiGradientShell/);
-    expect(source).toMatch(/LOGIN_HEADER_VISUAL_BODY/);
+    expect(source).toMatch(/loginHeaderVisualBody/);
     expect(source).toMatch(/paddingTop:\s*headerPadTop/);
+    expect(source).toMatch(/headerRow/);
     const scrollBlock = source.match(/scroll:\s*\{[^}]+\}/)?.[0] ?? "";
     expect(scrollBlock).toMatch(/paddingTop:\s*0/);
   });
@@ -159,6 +209,163 @@ describe("LoginPage — header edge-to-edge + texte sous safe area", () => {
     expect(rootLayout).toMatch(/statusBarBackgroundColor:\s*"transparent"/);
     expect(rootLayout).toMatch(/statusBarStyle:\s*"light"/);
   });
+
+  it("bandeau hors ScrollView (textes ne défilent pas sous la barre d’état)", () => {
+    const heroJsx = source.indexOf(
+      "styles.hero, compact && styles.heroCompact"
+    );
+    const scrollJsx = source.search(/<ScrollView[\s\n]/);
+    expect(heroJsx).toBeGreaterThan(-1);
+    expect(scrollJsx).toBeGreaterThan(-1);
+    expect(heroJsx).toBeLessThan(scrollJsx);
+    expect(source).toMatch(/Espace adhérent/);
+  });
+});
+
+describe("login — présentation compacte adaptative", () => {
+  it("compact si clavier ouvert ou fontScale ≥ seuil", () => {
+    expect(LOGIN_COMPACT_FONT_SCALE_THRESHOLD).toBe(1.3);
+    expect(
+      isLoginLayoutCompact({ keyboardVisible: false, fontScale: 1 })
+    ).toBe(false);
+    expect(
+      isLoginLayoutCompact({ keyboardVisible: true, fontScale: 1 })
+    ).toBe(true);
+    expect(
+      isLoginLayoutCompact({ keyboardVisible: false, fontScale: 1.3 })
+    ).toBe(true);
+    expect(
+      isLoginLayoutCompact({ keyboardVisible: false, fontScale: 2 })
+    ).toBe(true);
+    expect(isLoginKeyboardCompact(false)).toBe(false);
+    expect(isLoginKeyboardCompact(true)).toBe(true);
+  });
+
+  it("conserve le grand logo / bandeau fermé ; compact ouvert", () => {
+    expect(loginBrandLogoSize(false)).toBe(AMAKI_BRAND_LOGO_SIZE);
+    expect(loginBrandLogoSize(true)).toBe(AMAKI_BRAND_LOGO_SIZE_COMPACT);
+    expect(AMAKI_BRAND_LOGO_SIZE_COMPACT).toBe(40);
+    expect(LOGIN_LOGO_FRAME_PADDING_COMPACT).toBe(4);
+    expect(loginHeaderVisualBody(false)).toBe(LOGIN_HEADER_VISUAL_BODY);
+    expect(loginHeaderVisualBody(true)).toBe(LOGIN_HEADER_VISUAL_BODY_COMPACT);
+    expect(LOGIN_HEADER_VISUAL_BODY_COMPACT).toBe(72);
+    expect(LOGIN_HEADER_VISUAL_BODY_COMPACT).toBeLessThan(
+      LOGIN_HEADER_VISUAL_BODY
+    );
+  });
+
+  it("agrandit le bandeau avec fontScale sans plafonner la police", () => {
+    expect(loginHeaderVisualBody(false, 2)).toBeGreaterThan(
+      loginHeaderVisualBody(false, 1)
+    );
+    expect(loginHeaderVisualBody(true, 2)).toBeGreaterThan(
+      loginHeaderVisualBody(true, 1)
+    );
+  });
+
+  it("ajoute une marge de scroll lorsque le clavier est ouvert", () => {
+    expect(LOGIN_KEYBOARD_SCROLL_EXTRA).toBe(48);
+    expect(LOGIN_BOTTOM_SAFE_FLOOR).toBe(48);
+    expect(loginScrollPaddingBottom(0, false, 16)).toBe(LOGIN_BOTTOM_SAFE_FLOOR);
+    expect(loginScrollPaddingBottom(10, true, 16)).toBe(
+      LOGIN_BOTTOM_SAFE_FLOOR + LOGIN_KEYBOARD_SCROLL_EXTRA
+    );
+    expect(loginScrollPaddingBottom(64, false, 16)).toBe(64);
+  });
+
+  it("compense la hauteur IME Android sans double resize", () => {
+    expect(
+      loginAndroidKeyboardFormInset({
+        platform: "android",
+        keyboardHeight: 279,
+        windowAlreadyResized: false,
+      })
+    ).toBe(279);
+    expect(
+      loginAndroidKeyboardFormInset({
+        platform: "android",
+        keyboardHeight: 279,
+        windowAlreadyResized: true,
+      })
+    ).toBe(0);
+    expect(
+      loginAndroidKeyboardFormInset({
+        platform: "ios",
+        keyboardHeight: 279,
+      })
+    ).toBe(0);
+    expect(
+      loginAndroidKeyboardFormInset({
+        platform: "android",
+        keyboardHeight: 0,
+      })
+    ).toBe(0);
+    expect(loginWindowAlreadyResizedForKeyboard(734, 734)).toBe(false);
+    expect(loginWindowAlreadyResizedForKeyboard(734, 450)).toBe(true);
+  });
+
+  it("écart logo / sous-titre toujours non négatif", () => {
+    expect(loginLogoWrapMarginTop(1)).toBe(LOGIN_LOGO_WRAP_MARGIN_TOP);
+    expect(loginLogoWrapMarginTop(1.3)).toBe(LOGIN_LOGO_WRAP_MARGIN_TOP);
+    expect(loginLogoWrapMarginTop(2)).toBeGreaterThanOrEqual(0);
+    expect(loginShellPaddingBottom(true, 1)).toBe(10);
+    expect(loginShellPaddingBottom(false, 2)).toBeGreaterThanOrEqual(
+      loginShellPaddingBottom(false, 1)
+    );
+  });
+
+  it("œil : taille visuelle fixe (indépendante du fontScale)", () => {
+    expect(LOGIN_EYE_ICON_VISUAL_SIZE).toBe(22);
+    expect(loginEyeIconVisualSize(1)).toBe(22);
+    expect(loginEyeIconVisualSize(2)).toBe(22);
+    expect(loginEyeIconVisualSize(3)).toBe(22);
+    expect(loginEyeIconVisualSize(2)).toBeLessThan(LOGIN_HIT_SIZE);
+  });
+});
+
+describe("login — accessibilité grands caractères", () => {
+  const source = readFileSync(join(srcDir, "../../app/sign-in.tsx"), "utf8");
+  const eyeIcon = readFileSync(
+    join(srcDir, "../../components/ui/password-visibility-icon.tsx"),
+    "utf8"
+  );
+
+  it("placeholder e-mail court + œil View hors bordure + cible 48 dp", () => {
+    expect(LOGIN_EMAIL_PLACEHOLDER).toBe("Votre e-mail");
+    expect(LOGIN_HIT_SIZE).toBe(48);
+    expect(source).toMatch(/LOGIN_EMAIL_PLACEHOLDER/);
+    expect(source).toMatch(/LOGIN_HIT_SIZE/);
+    expect(source).toMatch(/passwordBlock/);
+    expect(source).toMatch(/PasswordVisibilityIcon/);
+    expect(source).toMatch(/eyeGlyphBox/);
+    expect(source).not.toMatch(/allowFontScaling=\{false\}/);
+    expect(source).not.toMatch(/maxFontSizeMultiplier/);
+    expect(source).not.toMatch(/visibility_off|eye\.slash|eye\.fill/);
+    expect(eyeIcon).toMatch(/PasswordVisibilityIcon/);
+    expect(eyeIcon).not.toMatch(/SymbolView/);
+  });
+
+  it("roue dentée View réservée au DEV, indépendante du fontScale", () => {
+    expect(source).toMatch(/__DEV__/);
+    expect(source).toMatch(/openLoginDevMenu|expo-dev-menu/);
+    expect(source).toMatch(/Menu développement/);
+    expect(source).toMatch(/HeaderSettingsGearIcon/);
+    expect(source).not.toMatch(/gearshape\.fill|SymbolView/);
+    expect(source).toMatch(/numberOfLines=\{3\}/);
+    expect(source).toMatch(/headerSide/);
+    expect(source).toMatch(/headerCenter/);
+  });
+
+  it("ne ferme pas le clavier au défilement ; pas de Keyboard.dismiss", () => {
+    expect(source).toMatch(/keyboardDismissMode="none"/);
+    expect(source).not.toMatch(/keyboardDismissMode="on-drag"/);
+    expect(source).not.toMatch(/Keyboard\.dismiss\(/);
+  });
+
+  it("sous-titre conservé aussi en présentation compacte", () => {
+    expect(source).toMatch(/Espace adhérent/);
+    expect(source).not.toMatch(/\{!compact \? \([\s\S]*Espace adhérent/);
+  });
 });
 
 describe("écran sign-in — garde-fous", () => {
@@ -174,9 +381,16 @@ describe("écran sign-in — garde-fous", () => {
     expect(source).toMatch(/await signIn\(trimmed,\s*password\)/);
   });
 
-  it("ne journalise pas le mot de passe", () => {
+  it("ne journalise pas le mot de passe ni l’e-mail ; instrumentation retirée", () => {
     expect(source).not.toMatch(/console\.(log|debug|info|warn|error)\([^)]*password/);
     expect(source).not.toMatch(/console\.(log|debug|info)\(\s*password\s*\)/);
+    expect(source).not.toMatch(/console\.(log|debug|info|warn|error)\([^)]*email/);
+    expect(source).not.toMatch(/\[login-a11y\]/);
+    expect(source).not.toMatch(/logLoginA11y/);
+    expect(source).not.toMatch(/login-a11y-instrumentation/);
+    expect(source).not.toMatch(/js-blurTextInput/);
+    expect(source).not.toMatch(/layout-probe/);
+    expect(source).not.toMatch(/TextInput\.State/);
   });
 
   it("lien mot de passe oublié vers la route déclarée", () => {
@@ -192,5 +406,38 @@ describe("écran sign-in — garde-fous", () => {
       "utf8"
     );
     expect(shell).toMatch(/home-header-gradient\.png/);
+  });
+
+  it("conserve compensation clavier et garde-fous layout", () => {
+    expect(source).toMatch(/Keyboard\.addListener/);
+    expect(source).toMatch(/isLoginLayoutCompact/);
+    expect(source).toMatch(/loginHeaderVisualBody/);
+    expect(source).toMatch(/headerRow/);
+    expect(source).toMatch(/returnKeyType="next"/);
+    expect(source).toMatch(/returnKeyType="go"/);
+    expect(source).toMatch(/passwordRef\.current\?\.focus/);
+    expect(source).toMatch(
+      /behavior=\{Platform\.OS === "ios" \? "padding" : undefined\}/
+    );
+    expect(source).toMatch(
+      /keyboardShouldPersistTaps=\{LOGIN_KEYBOARD_SHOULD_PERSIST_TAPS\}/
+    );
+    expect(source).toMatch(/LOGIN_KEYBOARD_SHOULD_PERSIST_TAPS = "handled"/);
+    expect(source).toMatch(/styles\.card,\s*compact && styles\.cardCompact/);
+    expect(source).toMatch(/loginScrollPaddingBottom/);
+    expect(source).toMatch(/loginLogoWrapMarginTop/);
+    expect(source).toMatch(/loginShellPaddingBottom/);
+    expect(source).toMatch(/loginAndroidKeyboardFormInset/);
+    expect(source).toMatch(/marginBottom:\s*androidFormInset/);
+    expect(source).toMatch(/keyboardDismissMode="none"/);
+    expect(source).toMatch(/scrollEnabled/);
+    expect(source).not.toMatch(/onScrollBeginDrag/);
+    const onShowBlock =
+      source.match(
+        /const onShow = Keyboard\.addListener\([\s\S]*?setKeyboardVisible\(true\);/
+      )?.[0] ?? "";
+    expect(onShowBlock.length).toBeGreaterThan(0);
+    expect(onShowBlock).not.toMatch(/scrollToEnd/);
+    expect(source).toMatch(/function scrollFormTowardSubmit/);
   });
 });

@@ -9,6 +9,7 @@ import {
   HEADER_VISUAL_BODY_LOGIN,
   headerContentPaddingTop,
   headerMinHeight,
+  headerVisualBodyForMultilineTitle,
   resolveHeaderStatusInset,
   shouldShowHeaderBack,
 } from "@/features/layout/gradient-header-model";
@@ -21,7 +22,17 @@ describe("gradient-header-model", () => {
     expect(HEADER_VISUAL_BODY).toBe(56);
     expect(HEADER_VISUAL_BODY_HOME).toBe(108);
     expect(HEADER_VISUAL_BODY_LOGIN).toBe(96);
-    expect(HEADER_ICON_HIT_SIZE).toBe(44);
+    expect(HEADER_ICON_HIT_SIZE).toBe(48);
+  });
+
+  it("corps multiligne s’agrandit avec fontScale sans plafonner", () => {
+    expect(headerVisualBodyForMultilineTitle(1)).toBe(HEADER_VISUAL_BODY + 22);
+    expect(headerVisualBodyForMultilineTitle(2)).toBeGreaterThan(
+      headerVisualBodyForMultilineTitle(1)
+    );
+    expect(headerVisualBodyForMultilineTitle(0.5)).toBe(
+      headerVisualBodyForMultilineTitle(1)
+    );
   });
 
   it("resolveHeaderStatusInset = max(safe, bar, floor)", () => {

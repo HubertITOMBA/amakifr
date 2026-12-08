@@ -385,6 +385,14 @@ describe("garde source complémentaire (non principale)", () => {
     expect(src).not.toMatch(/console\.(log|debug|info|warn).*email/i);
   });
 
+  it("forgot-password : maintien clavier au scroll (inset Android, pas dismiss)", () => {
+    const src = readFileSync(join(appDir, "forgot-password.tsx"), "utf8");
+    expect(src).toMatch(/loginAndroidKeyboardFormInset/);
+    expect(src).toMatch(/keyboardDismissMode="none"/);
+    expect(src).not.toMatch(/keyboardDismissMode="on-drag"/);
+    expect(src).not.toMatch(/Keyboard\.dismiss\(/);
+  });
+
   it("sign-in : navigateToForgotPassword sans query secrets", () => {
     const src = readFileSync(join(appDir, "sign-in.tsx"), "utf8");
     expect(src).toMatch(/navigateToForgotPassword/);

@@ -1,6 +1,7 @@
-import { useEffect } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   BackHandler,
+  Keyboard,
   KeyboardAvoidingView,
   Platform,
   Pressable,
@@ -8,13 +9,20 @@ import {
   StyleSheet,
   Text,
   TextInput,
+  useWindowDimensions,
   View,
 } from "react-native";
 import { SymbolView } from "expo-symbols";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { AmakiGradientHeader } from "@/components/layout/amaki-gradient-header";
+import { headerVisualBodyForMultilineTitle } from "@/features/layout/gradient-header-model";
 import { PrimaryButton } from "@/components/ui/primary-button";
-import { passwordVisibilityToggleLabel } from "@/features/auth/sign-in-model";
+import {
+  loginAndroidKeyboardFormInset,
+  loginScrollPaddingBottom,
+  loginWindowAlreadyResizedForKeyboard,
+  passwordVisibilityToggleLabel,
+} from "@/features/auth/sign-in-model";
 import {
   PASSWORD_RESET_CODE_HELPER,
   PASSWORD_RESET_EDIT_ADDRESS_LABEL,
@@ -55,10 +63,29 @@ const emailFieldAutofillProps = {
  */
 export default function ForgotPasswordScreen() {
   const insets = useSafeAreaInsets();
+  const { fontScale, height: windowHeight } = useWindowDimensions();
+  const windowHeightAtRestRef = useRef(windowHeight);
+  const [keyboardVisible, setKeyboardVisible] = useState(false);
+  const [keyboardHeight, setKeyboardHeight] = useState(0);
   const { state, flow } = useForgotPasswordFlow();
   const remaining = passwordResetCooldownRemaining(
     state.cooldownEndsAt,
     Date.now()
+  );
+  const headerVisualBody = headerVisualBodyForMultilineTitle(fontScale);
+  const windowAlreadyResized = loginWindowAlreadyResizedForKeyboard(
+    windowHeightAtRestRef.current,
+    windowHeight
+  );
+  const androidFormInset = loginAndroidKeyboardFormInset({
+    platform: Platform.OS,
+    keyboardHeight,
+    windowAlreadyResized,
+  });
+  const scrollPadBottom = loginScrollPaddingBottom(
+    insets.bottom,
+    keyboardVisible,
+    AmakiSpacing.lg
   );
 
   useEffect(() => {
@@ -76,6 +103,34 @@ export default function ForgotPasswordScreen() {
     return () => clearInterval(id);
   }, [remaining, flow]);
 
+  /**
+   * Même mécanisme que le login (passe 4) : inset Android si la fenêtre
+   * n’est pas réduite par adjustResize ; iOS via KeyboardAvoidingView.
+   */
+  useEffect(() => {
+    const showEvent =
+      Platform.OS === "ios" ? "keyboardWillShow" : "keyboardDidShow";
+    const hideEvent =
+      Platform.OS === "ios" ? "keyboardWillHide" : "keyboardDidHide";
+    const onShow = Keyboard.addListener(showEvent, (e) => {
+      const kbH =
+        e?.endCoordinates && typeof e.endCoordinates.height === "number"
+          ? Math.round(e.endCoordinates.height)
+          : 0;
+      setKeyboardHeight(kbH);
+      setKeyboardVisible(true);
+    });
+    const onHide = Keyboard.addListener(hideEvent, () => {
+      setKeyboardHeight(0);
+      setKeyboardVisible(false);
+      windowHeightAtRestRef.current = windowHeight;
+    });
+    return () => {
+      onShow.remove();
+      onHide.remove();
+    };
+  }, [windowHeight]);
+
   const sidePad = Math.max(insets.left, insets.right, 0);
   const busy = state.loading || flow.isBusy();
   const requestPreview = passwordResetEmailPreview(state.email);
@@ -85,26 +140,44 @@ export default function ForgotPasswordScreen() {
     <View style={styles.root}>
       <AmakiGradientHeader
         title={PASSWORD_RESET_SCREEN_TITLE}
+        titleNumberOfLines={2}
+        visualBody={headerVisualBody}
         showBack
         onBack={() => flow.onBack()}
       />
-      <KeyboardAvoidingView
-        style={styles.flex}
-        behavior={Platform.OS === "ios" ? "padding" : undefined}
-        keyboardVerticalOffset={Platform.OS === "ios" ? 8 : 0}
+      {/**
+       * Coque formulaire : sous Android, marginBottom = keyboardH si
+       * adjustResize n’a pas réduit windowH (edge-to-edge / status translucide).
+       */}
+      <View
+        style={[
+          styles.flex,
+          androidFormInset > 0 ? { marginBottom: androidFormInset } : null,
+        ]}
       >
-        <ScrollView
-          contentContainerStyle={[
-            styles.scroll,
-            {
-              paddingBottom: Math.max(insets.bottom, AmakiSpacing.lg),
-              paddingLeft: AmakiSpacing.lg + sidePad,
-              paddingRight: AmakiSpacing.lg + sidePad,
-            },
-          ]}
-          keyboardShouldPersistTaps="handled"
-          bounces={false}
+        <KeyboardAvoidingView
+          style={styles.flex}
+          behavior={Platform.OS === "ios" ? "padding" : undefined}
+          keyboardVerticalOffset={Platform.OS === "ios" ? 8 : 0}
         >
+          <ScrollView
+            style={styles.flex}
+            contentContainerStyle={[
+              styles.scroll,
+              {
+                paddingBottom: scrollPadBottom,
+                paddingLeft: AmakiSpacing.lg + sidePad,
+                paddingRight: AmakiSpacing.lg + sidePad,
+              },
+            ]}
+            keyboardShouldPersistTaps="handled"
+            keyboardDismissMode="none"
+            scrollEnabled
+            bounces={false}
+            alwaysBounceVertical={false}
+            overScrollMode="always"
+            contentInsetAdjustmentBehavior="never"
+          >
           <View style={styles.card}>
             {state.step === "request" ? (
               <>
@@ -119,8 +192,6 @@ export default function ForgotPasswordScreen() {
                     flow.setEmail(e.nativeEvent.text);
                   }}
                   editable={!busy}
-                  placeholder="vous@exemple.com"
-                  placeholderTextColor={AmakiColors.textMuted}
                   accessibilityLabel="E-mail"
                 />
                 {requestPreview ? (
@@ -337,8 +408,9 @@ export default function ForgotPasswordScreen() {
               </>
             )}
           </View>
-        </ScrollView>
-      </KeyboardAvoidingView>
+          </ScrollView>
+        </KeyboardAvoidingView>
+      </View>
     </View>
   );
 }

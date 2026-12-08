@@ -42,15 +42,20 @@ describe("AmakiGradientHeader — source", () => {
     expect(source).toMatch(/StatusBar style="light"/);
   });
 
-  it("titre, retour, menu, action droite, hit 44", () => {
+  it("titre, retour View, menu, action droite, hit ≥ 48", () => {
     expect(source).toMatch(/showBack/);
     expect(source).toMatch(/accessibilityLabel="Retour"/);
+    expect(source).toMatch(/HeaderBackChevronIcon/);
+    expect(source).toMatch(/titleNumberOfLines/);
+    expect(source).toMatch(/visualBody/);
+    expect(source).toMatch(/alignSelf:\s*"stretch"/);
     expect(source).toMatch(/showMenu/);
     expect(source).toMatch(/accessibilityLabel="Ouvrir le menu"/);
     expect(source).toMatch(/rightSlot/);
     expect(source).toMatch(/AmakiHeaderIconButton/);
-    expect(HEADER_ICON_HIT_SIZE).toBe(44);
+    expect(HEADER_ICON_HIT_SIZE).toBe(48);
     expect(source).toMatch(/HEADER_ICON_HIT_SIZE/);
+    expect(source).not.toMatch(/chevron\.left|arrow_back/);
   });
 
   it("hauteur mini via helpers", () => {

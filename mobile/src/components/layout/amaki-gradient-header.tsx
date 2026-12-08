@@ -14,6 +14,7 @@ import { StatusBar } from "expo-status-bar";
 import { SymbolView } from "expo-symbols";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import headerGradient from "@/assets/images/home-header-gradient.png";
+import { HeaderBackChevronIcon } from "@/components/ui/header-vector-icons";
 import {
   HEADER_BOTTOM_RADIUS,
   HEADER_ICON_HIT_SIZE,
@@ -60,6 +61,15 @@ export type AmakiGradientHeaderProps = {
    * Les écrans Sondages passent une valeur plus haute si besoin.
    */
   shellPaddingBottom?: number;
+  /**
+   * Nombre max de lignes du titre (défaut 1).
+   * Passer 2 pour autoriser le retour naturel (ex. Mot de passe oublié).
+   */
+  titleNumberOfLines?: number;
+  /**
+   * Corps visuel override (hors inset). Utile avec titre multiligne.
+   */
+  visualBody?: number;
 };
 
 /**
@@ -146,6 +156,8 @@ export function AmakiGradientHeader({
   centerSlot,
   bottomRadius = HEADER_BOTTOM_RADIUS,
   shellPaddingBottom = AmakiSpacing.md,
+  titleNumberOfLines = 1,
+  visualBody: visualBodyProp,
 }: AmakiGradientHeaderProps) {
   const insets = useSafeAreaInsets();
   useLightTranslucentStatusBar();
@@ -156,7 +168,8 @@ export function AmakiGradientHeader({
   );
   const padTop = headerContentPaddingTop(statusInset);
   const visualBody =
-    variant === "home" ? HEADER_VISUAL_BODY_HOME : HEADER_VISUAL_BODY;
+    visualBodyProp ??
+    (variant === "home" ? HEADER_VISUAL_BODY_HOME : HEADER_VISUAL_BODY);
 
   return (
     <View style={styles.root}>
@@ -181,16 +194,7 @@ export function AmakiGradientHeader({
                     pressed && styles.iconBtnPressed,
                   ]}
                 >
-                  <SymbolView
-                    name={{
-                      ios: "chevron.left",
-                      android: "arrow_back",
-                      web: "arrow_back",
-                    }}
-                    size={22}
-                    tintColor="#ffffff"
-                    weight="medium"
-                  />
+                  <HeaderBackChevronIcon size={22} color="#ffffff" />
                 </Pressable>
               ) : null}
               {showMenu ? (
@@ -221,7 +225,10 @@ export function AmakiGradientHeader({
             <View style={styles.center} accessibilityRole="header">
               {centerSlot ?? (
                 <>
-                  <Text style={styles.title} numberOfLines={1}>
+                  <Text
+                    style={styles.title}
+                    numberOfLines={titleNumberOfLines}
+                  >
                     {title}
                   </Text>
                   {subtitle ? (
@@ -242,7 +249,7 @@ export function AmakiGradientHeader({
 }
 
 /**
- * Bouton icône standard pour rightSlot (44×44).
+ * Bouton icône standard pour rightSlot (≥ 48×48 dp).
  */
 export function AmakiHeaderIconButton({
   accessibilityLabel,
@@ -320,6 +327,8 @@ const styles = StyleSheet.create({
     fontWeight: "800",
     fontSize: 18,
     textAlign: "center",
+    /** Nécessaire pour le wrap sous alignItems:center du parent. */
+    alignSelf: "stretch",
     textShadowColor: "rgba(0,0,0,0.35)",
     textShadowOffset: { width: 0, height: 1 },
     textShadowRadius: 2,

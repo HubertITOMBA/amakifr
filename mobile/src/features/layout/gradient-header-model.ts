@@ -38,8 +38,31 @@ export const HEADER_BOTTOM_RADIUS_COMPACT = 12;
 /** Padding bas de coque pour les écrans Sondages (espace sous le bandeau). */
 export const HEADER_SHELL_PADDING_BOTTOM_SONDAGES = 24;
 
-/** Zone tactile minimale (accessibilité). */
-export const HEADER_ICON_HIT_SIZE = 44;
+/**
+ * Zone tactile minimale header (accessibilité Android ≥ 48 dp).
+ * Visuel d’icône conservé ~22 dp, centré dans ce hit box.
+ */
+export const HEADER_ICON_HIT_SIZE = 48;
+
+/**
+ * Corps visuel lorsque le titre peut occuper 2 lignes (ex. Mot de passe oublié).
+ * Agrandit avec fontScale sans plafonner la police.
+ *
+ * @param fontScale - facteur système (≥ 1)
+ * @param base - corps de référence (défaut HEADER_VISUAL_BODY)
+ */
+export function headerVisualBodyForMultilineTitle(
+  fontScale: number = 1,
+  base: number = HEADER_VISUAL_BODY
+): number {
+  const scale =
+    typeof fontScale === "number" && Number.isFinite(fontScale)
+      ? Math.max(1, fontScale)
+      : 1;
+  /** Place pour une 2ᵉ ligne + marge sous grands caractères. */
+  const secondLine = 22 + Math.ceil((scale - 1) * 28);
+  return base + secondLine;
+}
 
 /**
  * Inset supérieur fiable : max(safe-area, StatusBar.currentHeight, plancher).
