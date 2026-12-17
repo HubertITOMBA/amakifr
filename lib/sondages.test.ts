@@ -3,6 +3,7 @@ import {
   countSurveysToComplete,
   getSondageStatusPresentation,
   getSurveyRequiredProgress,
+  isLiveDiffusionTerminee,
   isRequiredQuestionAnswered,
   isSondageCorrigeVisiblesPourAdherent,
   isSondageResultatsCollectifsVisiblesPourAdherent,
@@ -315,5 +316,52 @@ describe("isSondageCorrigeVisiblesPourAdherent", () => {
         corrigeVisiblesAdherents: true,
       })
     ).toBe(true);
+  });
+});
+
+describe("isLiveDiffusionTerminee", () => {
+  it("refuse une liste vide", () => {
+    expect(isLiveDiffusionTerminee([])).toBe(false);
+  });
+
+  it("reste false si la dernière question est seulement Fermee (cas A54 / Q3)", () => {
+    expect(
+      isLiveDiffusionTerminee([
+        { liveEtat: "CorrigeRevele" },
+        { liveEtat: "CorrigeRevele" },
+        { liveEtat: "Fermee" },
+      ])
+    ).toBe(false);
+  });
+
+  it("reste false pour un quiz à une seule question Fermee", () => {
+    expect(isLiveDiffusionTerminee([{ liveEtat: "Fermee" }])).toBe(false);
+  });
+
+  it("reste false tant qu'une question est Ouverte ou EnAttente", () => {
+    expect(
+      isLiveDiffusionTerminee([
+        { liveEtat: "CorrigeRevele" },
+        { liveEtat: "Ouverte" },
+      ])
+    ).toBe(false);
+    expect(
+      isLiveDiffusionTerminee([
+        { liveEtat: "CorrigeRevele" },
+        { liveEtat: "EnAttente" },
+      ])
+    ).toBe(false);
+    expect(isLiveDiffusionTerminee([{ liveEtat: null }])).toBe(false);
+  });
+
+  it("passe à true seulement quand toutes les questions sont CorrigeRevele", () => {
+    expect(
+      isLiveDiffusionTerminee([
+        { liveEtat: "CorrigeRevele" },
+        { liveEtat: "CorrigeRevele" },
+        { liveEtat: "CorrigeRevele" },
+      ])
+    ).toBe(true);
+    expect(isLiveDiffusionTerminee([{ liveEtat: "CorrigeRevele" }])).toBe(true);
   });
 });

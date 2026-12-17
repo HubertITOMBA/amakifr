@@ -38,8 +38,14 @@ export type SondageSynthese = {
   dateFin: Date;
   status: string;
   totalReponses: number;
+  /**
+   * Effectif éligible à la clôture. `0` + `effectifHistoriqueDisponible=false`
+   * lorsque aucun snapshot n’existe (ne pas confondre avec l’effectif actuel).
+   */
   totalAdherentsActifs: number;
-  tauxParticipation: number;
+  /** `null` si l’effectif historique n’est pas conservé. */
+  tauxParticipation: number | null;
+  effectifHistoriqueDisponible: boolean;
   generatedAt: Date;
   questions: SondageSyntheseQuestion[];
 };
@@ -69,11 +75,17 @@ export function buildSondageSynthese(params: {
   dateFin: Date;
   status: string;
   totalAdherentsActifs: number;
+  effectifHistoriqueDisponible?: boolean;
   questions: QuestionWithRelations[];
   reponses: ReponseWithItems[];
 }): SondageSynthese {
   const totalReponses = params.reponses.length;
-  const tauxParticipation = percent(totalReponses, params.totalAdherentsActifs);
+  const effectifHistoriqueDisponible = Boolean(
+    params.effectifHistoriqueDisponible
+  );
+  const tauxParticipation = effectifHistoriqueDisponible
+    ? percent(totalReponses, params.totalAdherentsActifs)
+    : null;
 
   const questions: SondageSyntheseQuestion[] = params.questions.map((question) => {
     const itemsForQuestion = params.reponses.flatMap((r) =>
@@ -154,8 +166,11 @@ export function buildSondageSynthese(params: {
     dateFin: params.dateFin,
     status: params.status,
     totalReponses,
-    totalAdherentsActifs: params.totalAdherentsActifs,
+    totalAdherentsActifs: effectifHistoriqueDisponible
+      ? params.totalAdherentsActifs
+      : 0,
     tauxParticipation,
+    effectifHistoriqueDisponible,
     generatedAt: new Date(),
     questions,
   };

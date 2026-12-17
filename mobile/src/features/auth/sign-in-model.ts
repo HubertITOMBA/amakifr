@@ -318,3 +318,74 @@ export function shouldShowForgotPasswordLink(
 ): boolean {
   return typeof route === "string" && route.trim().length > 0;
 }
+
+/** Messages d’erreur login — libellés stables, accessibles (alert). */
+export const LOGIN_ERROR_INVALID_CREDENTIALS = "Identifiants incorrects";
+export const LOGIN_ERROR_RATE_LIMITED =
+  "Trop de tentatives de connexion. Réessayez plus tard.";
+export const LOGIN_ERROR_NETWORK =
+  "Serveur indisponible. Vérifiez votre connexion.";
+export const LOGIN_ERROR_SESSION_EXPIRED =
+  "Session expirée. Reconnectez-vous.";
+export const LOGIN_ERROR_GENERIC = "Connexion impossible";
+
+type LoginErrorLike = {
+  status?: number;
+  code?: string;
+  message?: string;
+};
+
+/**
+ * Détermine si une valeur ressemble à une erreur API client.
+ * Évite d’importer `ApiClientError` ici (modèle testable hors RN).
+ * Exige status numérique + code string (un `Error` générique ne suffit pas).
+ */
+function isLoginErrorLike(error: unknown): error is LoginErrorLike {
+  if (typeof error !== "object" || error === null) return false;
+  const e = error as LoginErrorLike;
+  return typeof e.status === "number" && typeof e.code === "string";
+}
+
+/**
+ * Mappe une erreur de connexion vers un message utilisateur français stable.
+ *
+ * Couvre : identifiants incorrects, rate-limit, réseau, session expirée.
+ *
+ * @param error - Erreur levée par `signIn` / `loginRequest`
+ * @returns Message affichable sous le formulaire (role=alert)
+ */
+export function mapLoginErrorToMessage(error: unknown): string {
+  if (!isLoginErrorLike(error)) {
+    return LOGIN_ERROR_GENERIC;
+  }
+
+  const status = typeof error.status === "number" ? error.status : undefined;
+  const code = typeof error.code === "string" ? error.code : "";
+  const message = typeof error.message === "string" ? error.message : "";
+
+  if (status === 429 || code === "RATE_LIMITED") {
+    return LOGIN_ERROR_RATE_LIMITED;
+  }
+
+  if (status === 0 || code === "NETWORK_ERROR") {
+    return LOGIN_ERROR_NETWORK;
+  }
+
+  const sessionExpired =
+    /session expirée/i.test(message) ||
+    (code === "UNAUTHENTICATED" && /expir/i.test(message));
+
+  if (sessionExpired) {
+    return LOGIN_ERROR_SESSION_EXPIRED;
+  }
+
+  if (status === 401 || code === "UNAUTHENTICATED") {
+    return LOGIN_ERROR_INVALID_CREDENTIALS;
+  }
+
+  if (message.trim().length > 0) {
+    return message;
+  }
+
+  return LOGIN_ERROR_GENERIC;
+}

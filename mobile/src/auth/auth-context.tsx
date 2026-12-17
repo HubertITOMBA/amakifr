@@ -35,6 +35,11 @@ const AuthContext = createContext<AuthContextValue | null>(null);
  * `unauthenticated` (état UI) ≠ `clearTokens()` (persistance).
  * Erreurs réseau / 429 / 500 pendant restore : UI unauthenticated,
  * tokens conservés pour une prochaine tentative.
+ *
+ * `status === "loading"` est réservé au **chargement initial** de session
+ * (`restoreSession`). La soumission du formulaire de connexion ne doit
+ * pas basculer vers `loading` : le RootNavigator démonterait sinon
+ * l’écran sign-in et les messages d’erreur seraient perdus.
  */
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [status, setStatus] = useState<AuthStatus>("loading");
@@ -85,9 +90,21 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [restoreSession]);
 
   const signIn = useCallback(async (email: string, password: string) => {
-    const session = await loginRequest(email.trim(), password);
-    setUser(session.user);
-    setStatus("authenticated");
+    // Purge identité / droits de la session précédente dès le démarrage
+    // du login (évite un flash ADMIN sur un compte MEMBRE).
+    // Rester en `unauthenticated` pendant la requête : le spinner du
+    // bouton Connexion (état local sign-in) suffit ; ne pas démonter le formulaire.
+    setUser(null);
+    setStatus("unauthenticated");
+    try {
+      const session = await loginRequest(email.trim(), password);
+      setUser(session.user);
+      setStatus("authenticated");
+    } catch (error) {
+      setUser(null);
+      setStatus("unauthenticated");
+      throw error;
+    }
   }, []);
 
   const signOut = useCallback(async () => {

@@ -16,6 +16,9 @@ import {
   type SondageQuestionInput,
   type SondageReponseItemInput,
 } from "@/lib/sondages";
+import { adminParticipationEligibleAdherentWhere } from "@/lib/sondages-admin-eligible";
+import { computeParticipationTotals } from "@/lib/sondages-admin-participation";
+import { queryLiveQuestionEligibleStats } from "@/lib/sondages-admin-live-question-queries";
 import { listSondageNotifyEligibleUserIds } from "@/lib/sondages-notifications";
 import { buildSondageSynthese, type SondageSynthese } from "@/lib/sondages-synthese";
 import { buildSondageSynthesePDF } from "@/lib/sondages-synthese-pdf";
@@ -24,6 +27,11 @@ import {
   closeSondageService,
   publishSondageService,
 } from "@/lib/services/sondages/publish-and-close-sondage";
+import {
+  buildWebAdherentLiveQuizStub,
+  isWebAdherentLiveQuizBlocked,
+  WEB_LIVE_SUBMIT_REFUSED,
+} from "@/lib/sondages-web-adherent-live";
 import jsPDF from "jspdf";
 import {
   Prisma,
@@ -31,6 +39,7 @@ import {
   SondageQuestionType,
   SondageStatus,
   UserRole,
+  UserStatus,
 } from "@prisma/client";
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
@@ -152,10 +161,40 @@ const sondageInclude = {
 
 async function assertAdmin() {
   const session = await auth();
-  if (!session?.user?.id || session.user.role !== UserRole.ADMIN) {
+  if (!session?.user?.id) {
     return { ok: false as const, error: "Non autorisé" };
   }
-  return { ok: true as const, userId: session.user.id };
+  const user = await db.user.findUnique({
+    where: { id: session.user.id },
+    select: { id: true, role: true, status: true },
+  });
+  if (
+    !user ||
+    user.role !== UserRole.ADMIN ||
+    user.status !== UserStatus.Actif
+  ) {
+    return { ok: false as const, error: "Non autorisé" };
+  }
+  return { ok: true as const, userId: user.id };
+}
+
+/**
+ * Garde Web pilote En direct — ADMIN **actif** relu en base
+ * (une session ancienne d’un compte désactivé ne conserve pas le pilotage).
+ */
+async function assertAdminLivePilotActor() {
+  const admin = await assertAdmin();
+  if (!admin.ok) {
+    return admin;
+  }
+  const actor = {
+    userId: admin.userId,
+    role: UserRole.ADMIN,
+    status: UserStatus.Actif,
+    adminRoles: [] as string[],
+    channel: "web" as const,
+  };
+  return { ok: true as const, userId: admin.userId, actor };
 }
 
 async function assertAdherent() {
@@ -164,16 +203,26 @@ async function assertAdherent() {
     return { ok: false as const, error: "Non autorisé" };
   }
 
-  const adherent = await db.adherent.findUnique({
-    where: { userId: session.user.id },
-    select: { id: true, firstname: true, lastname: true },
+  const user = await db.user.findUnique({
+    where: { id: session.user.id },
+    select: {
+      status: true,
+      adherent: { select: { id: true, firstname: true, lastname: true } },
+    },
   });
 
-  if (!adherent) {
+  if (!user || user.status !== UserStatus.Actif) {
+    return { ok: false as const, error: "Non autorisé" };
+  }
+  if (!user.adherent) {
     return { ok: false as const, error: "Profil adhérent introuvable" };
   }
 
-  return { ok: true as const, adherentId: adherent.id, userId: session.user.id };
+  return {
+    ok: true as const,
+    adherentId: user.adherent.id,
+    userId: session.user.id,
+  };
 }
 
 function validateQuestionsStructure(questions: SondageQuestionInput[]): string | null {
@@ -693,9 +742,10 @@ export async function addQuestionsToSondage(
 }
 
 /**
- * Audience de notification pour la confirmation de publication (adhérents actifs éligibles).
+ * Audience de notification pour la confirmation de publication : tous les
+ * comptes actifs disposant d’une fiche adhérent, quel que soit leur rôle.
  *
- * @returns count d’utilisateurs qui recevront in-app / push (email si adresse présente)
+ * @returns count d’utilisateurs qui recevront in-app / push (email seulement si l’adresse est exploitable)
  */
 export async function getSondagePublishAudiencePreview() {
   try {
@@ -708,8 +758,8 @@ export async function getSondagePublishAudiencePreview() {
       count: userIds.length,
       message:
         userIds.length === 0
-          ? "Aucun adhérent actif éligible ne sera averti."
-          : `${userIds.length} adhérent(s) actif(s) (membres et administrateurs avec fiche adhérent) seront avertis par notification dans l’application et push ; un e-mail sera envoyé à ceux qui ont une adresse.`,
+          ? "Aucun compte actif avec fiche adhérent ne sera averti."
+          : `${userIds.length} compte(s) actif(s) disposant d’une fiche adhérent, quel que soit leur rôle, recevront une notification dans l’application et une notification push. Un e-mail sera envoyé uniquement à ceux dont l’adresse est exploitable.`,
     };
   } catch (error) {
     console.error("Erreur getSondagePublishAudiencePreview:", error);
@@ -1064,30 +1114,54 @@ export async function deleteSondage(sondageId: string) {
 
 /**
  * Liste la participation des adhérents actifs à un sondage (admin).
+ *
+ * @param sondageId - Identifiant du questionnaire
+ * @param opts.liveQuestionId - Si fourni (Quiz en direct), indique pour chaque adhérent s'il a répondu à cette question
  */
-export async function getSondageParticipationAdmin(sondageId: string) {
+export async function getSondageParticipationAdmin(
+  sondageId: string,
+  opts?: { liveQuestionId?: string | null }
+) {
   try {
     const guard = await assertAdmin();
     if (!guard.ok) return { success: false, error: guard.error };
 
     const parsed = SondageIdSchema.parse({ id: sondageId });
+    const requestedLiveQuestionId =
+      typeof opts?.liveQuestionId === "string" && opts.liveQuestionId.trim()
+        ? opts.liveQuestionId.trim()
+        : null;
     const sondage = await db.sondage.findUnique({
       where: { id: parsed.id },
-      select: { id: true, sujet: true },
+      select: { id: true, sujet: true, modeEnDirect: true },
     });
 
     if (!sondage) {
       return { success: false, error: "Sondage introuvable" };
     }
 
+    let liveQuestionId: string | null = null;
+    if (requestedLiveQuestionId) {
+      const liveQuestion = await db.sondageQuestion.findFirst({
+        where: {
+          id: requestedLiveQuestionId,
+          sondageId: parsed.id,
+        },
+        select: { id: true },
+      });
+      if (!liveQuestion) {
+        return {
+          success: false,
+          error:
+            "La question indiquée n’appartient pas à ce questionnaire",
+        };
+      }
+      liveQuestionId = liveQuestion.id;
+    }
+
     const [adherents, reponses] = await Promise.all([
       db.adherent.findMany({
-        where: {
-          User: {
-            status: "Actif",
-            role: { in: [UserRole.MEMBRE, UserRole.ADMIN] },
-          },
-        },
+        where: adminParticipationEligibleAdherentWhere(),
         select: {
           id: true,
           firstname: true,
@@ -1108,28 +1182,54 @@ export async function getSondageParticipationAdmin(sondageId: string) {
       }),
     ]);
 
+    let liveAnsweredAdherentIds = new Set<string>();
+    if (liveQuestionId) {
+      const liveItems = await db.sondageReponseItem.findMany({
+        where: {
+          questionId: liveQuestionId,
+          Reponse: { sondageId: parsed.id },
+        },
+        select: {
+          Reponse: { select: { adherentId: true } },
+        },
+      });
+      liveAnsweredAdherentIds = new Set(
+        liveItems.map((row) => row.Reponse.adherentId)
+      );
+    }
+
     const reponseByAdherent = new Map(reponses.map((r) => [r.adherentId, r]));
+
+    // Participants construits d'abord à partir des adhérents éligibles :
+    // numérateur et dénominateur partagent ainsi la même population
+    // (les réponses de comptes devenus inactifs sont exclues des totaux).
+    const participants = adherents.map((a) => {
+      const rep = reponseByAdherent.get(a.id);
+      return {
+        adherentId: a.id,
+        nomComplet: `${a.firstname} ${a.lastname}`.trim(),
+        civility: a.civility,
+        email: a.User.email,
+        aRepondu: Boolean(rep),
+        aReponduQuestionLive: liveQuestionId
+          ? liveAnsweredAdherentIds.has(a.id)
+          : undefined,
+        reponseId: rep?.id ?? null,
+        soumiseLe: rep?.soumiseLe.toISOString() ?? null,
+        modifieLe: rep?.modifieLe.toISOString() ?? null,
+      };
+    });
+    const totals = computeParticipationTotals(participants);
 
     return {
       success: true,
       data: {
         sondageId: sondage.id,
         sujet: sondage.sujet,
-        totalActifs: adherents.length,
-        totalReponses: reponses.length,
-        participants: adherents.map((a) => {
-          const rep = reponseByAdherent.get(a.id);
-          return {
-            adherentId: a.id,
-            nomComplet: `${a.firstname} ${a.lastname}`.trim(),
-            civility: a.civility,
-            email: a.User.email,
-            aRepondu: Boolean(rep),
-            reponseId: rep?.id ?? null,
-            soumiseLe: rep?.soumiseLe.toISOString() ?? null,
-            modifieLe: rep?.modifieLe.toISOString() ?? null,
-          };
-        }),
+        totalActifs: totals.totalEligibles,
+        totalReponses: totals.totalRepondantsEligibles,
+        liveQuestionId,
+        participants,
       },
     };
   } catch (error) {
@@ -1138,6 +1238,67 @@ export async function getSondageParticipationAdmin(sondageId: string) {
     }
     console.error("Erreur getSondageParticipationAdmin:", error);
     return { success: false, error: "Erreur lors du chargement de la participation" };
+  }
+}
+
+const LiveQuestionStatsSchema = z.object({
+  sondageId: z.string().min(1),
+  questionId: z.string().min(1),
+});
+
+/**
+ * Compteurs de réponses pour une question en direct (adhérents distincts / éligibles).
+ */
+export async function getSondageLiveQuestionResponseStats(
+  sondageId: string,
+  questionId: string
+) {
+  try {
+    const guard = await assertAdmin();
+    if (!guard.ok) return { success: false, error: guard.error };
+
+    const parsed = LiveQuestionStatsSchema.parse({ sondageId, questionId });
+
+    const sondage = await db.sondage.findUnique({
+      where: { id: parsed.sondageId },
+      select: { id: true, modeEnDirect: true, kind: true },
+    });
+    if (!sondage) {
+      return { success: false, error: "Sondage introuvable" };
+    }
+    if (!sondage.modeEnDirect || sondage.kind !== "Quiz") {
+      return {
+        success: false,
+        error: "Compteur réservé aux Quiz en direct",
+      };
+    }
+
+    const question = await db.sondageQuestion.findFirst({
+      where: { id: parsed.questionId, sondageId: parsed.sondageId },
+      select: { id: true },
+    });
+    if (!question) {
+      return { success: false, error: "Question introuvable" };
+    }
+
+    const stats = await queryLiveQuestionEligibleStats(db, {
+      sondageId: parsed.sondageId,
+      questionId: parsed.questionId,
+    });
+
+    return {
+      success: true,
+      data: stats,
+    };
+  } catch (error) {
+    if (error instanceof z.ZodError) {
+      return { success: false, error: error.errors[0].message };
+    }
+    console.error("Erreur getSondageLiveQuestionResponseStats:", error);
+    return {
+      success: false,
+      error: "Impossible de charger les compteurs de réponses",
+    };
   }
 }
 
@@ -1202,8 +1363,26 @@ export async function getSondageForAdherent(sondageId: string) {
       return { success: false, error: "Sondage introuvable" };
     }
 
-    if (!isSondageVisiblePourAdherent(sondage) && sondage.status !== SondageStatus.Cloture) {
+    if (
+      !isSondageVisiblePourAdherent(sondage) &&
+      sondage.status !== SondageStatus.Cloture
+    ) {
       return { success: false, error: "Ce sondage n'est pas accessible" };
+    }
+
+    // WEB-LIVE-01 — Quiz en direct : métadonnées + message seulement (jamais le formulaire).
+    if (isWebAdherentLiveQuizBlocked(sondage)) {
+      const closed = !isSondageModifiable(sondage);
+      return {
+        success: true,
+        data: buildWebAdherentLiveQuizStub({
+          id: sondage.id,
+          sujet: sondage.sujet,
+          dateDebut: sondage.dateDebut,
+          dateFin: sondage.dateFin,
+          closed,
+        }),
+      };
     }
 
     const maReponse = await db.sondageReponse.findUnique({
@@ -1466,6 +1645,11 @@ export async function submitSondageReponse(input: z.infer<typeof SubmitReponseSc
       return { success: false, error: "Sondage introuvable" };
     }
 
+    // WEB-LIVE-01 — refus Web classique pour tout Quiz en direct (état réel en base).
+    if (isWebAdherentLiveQuizBlocked(sondage)) {
+      return { success: false, error: WEB_LIVE_SUBMIT_REFUSED };
+    }
+
     if (!isSondageModifiable(sondage)) {
       return {
         success: false,
@@ -1486,6 +1670,26 @@ export async function submitSondageReponse(input: z.infer<typeof SubmitReponseSc
     }
 
     const reponse = await db.$transaction(async (tx) => {
+      // Verrou + relecture : empêche une bascule modeEnDirect concurrente avant mutation.
+      await tx.$queryRaw`
+        SELECT id FROM sondages WHERE id = ${parsed.sondageId} FOR UPDATE
+      `;
+      const locked = await tx.sondage.findUnique({
+        where: { id: parsed.sondageId },
+        select: { modeEnDirect: true, status: true, dateDebut: true, dateFin: true },
+      });
+      if (!locked) {
+        throw new Error("Sondage introuvable");
+      }
+      if (isWebAdherentLiveQuizBlocked(locked)) {
+        throw new Error(WEB_LIVE_SUBMIT_REFUSED);
+      }
+      if (!isSondageModifiable(locked)) {
+        throw new Error(
+          "Ce sondage est clôturé : vos réponses ne peuvent plus être modifiées"
+        );
+      }
+
       const existing = await tx.sondageReponse.findUnique({
         where: {
           sondageId_adherentId: {
@@ -1538,6 +1742,16 @@ export async function submitSondageReponse(input: z.infer<typeof SubmitReponseSc
     if (error instanceof z.ZodError) {
       return { success: false, error: error.errors[0].message };
     }
+    if (error instanceof Error && error.message === WEB_LIVE_SUBMIT_REFUSED) {
+      return { success: false, error: WEB_LIVE_SUBMIT_REFUSED };
+    }
+    if (
+      error instanceof Error &&
+      error.message ===
+        "Ce sondage est clôturé : vos réponses ne peuvent plus être modifiées"
+    ) {
+      return { success: false, error: error.message };
+    }
     console.error("Erreur submitSondageReponse:", error);
     return { success: false, error: "Erreur lors de l'enregistrement de votre réponse" };
   } finally {
@@ -1574,22 +1788,16 @@ async function loadSondageSyntheseData(sondageId: string) {
 
   if (!sondage) return null;
 
-  const totalAdherentsActifs = await db.adherent.count({
-    where: {
-      User: {
-        status: "Actif",
-        role: { in: [UserRole.MEMBRE, UserRole.ADMIN] },
-      },
-    },
-  });
-
+  // Résultats collectifs historiques : toutes les réponses enregistrées.
+  // L’effectif éligible à la clôture n’est pas snapshoté (pas de migration).
   return buildSondageSynthese({
     sondageId: sondage.id,
     sujet: sondage.sujet,
     dateDebut: sondage.dateDebut,
     dateFin: sondage.dateFin,
     status: sondage.status,
-    totalAdherentsActifs,
+    totalAdherentsActifs: 0,
+    effectifHistoriqueDisponible: false,
     questions: sondage.questions,
     reponses: sondage.reponses,
   });
@@ -1711,20 +1919,29 @@ export async function setSondageModeEnDirect(
 }
 
 /**
- * Ouvre une question aux réponses (pilote En direct).
+ * Ouvre une question aux réponses (pilote En direct) — Web ADMIN uniquement.
  */
 export async function openSondageLiveQuestion(
   input: z.infer<typeof LiveQuestionSchema>
 ) {
   try {
-    const guard = await assertAdmin();
+    const guard = await assertAdminLivePilotActor();
     if (!guard.ok) return { success: false, error: guard.error };
     const parsed = LiveQuestionSchema.parse(input);
     const { openLiveQuestion } = await import(
       "@/lib/services/sondages/live-pilot"
     );
-    const data = await openLiveQuestion(null, parsed.sondageId, parsed.questionId);
-    return { success: true, message: "Question ouverte aux réponses", data };
+    const result = await openLiveQuestion(
+      guard.actor,
+      parsed.sondageId,
+      parsed.questionId
+    );
+    return {
+      success: true,
+      message: result.message,
+      data: result.quiz.snapshot,
+      applied: result.applied,
+    };
   } catch (error) {
     if (error instanceof z.ZodError) {
       return { success: false, error: error.errors[0].message };
@@ -1740,20 +1957,29 @@ export async function openSondageLiveQuestion(
 }
 
 /**
- * Ferme les réponses d'une question live.
+ * Ferme les réponses d'une question live — Web ADMIN uniquement.
  */
 export async function closeSondageLiveQuestion(
   input: z.infer<typeof LiveQuestionSchema>
 ) {
   try {
-    const guard = await assertAdmin();
+    const guard = await assertAdminLivePilotActor();
     if (!guard.ok) return { success: false, error: guard.error };
     const parsed = LiveQuestionSchema.parse(input);
     const { closeLiveQuestion } = await import(
       "@/lib/services/sondages/live-pilot"
     );
-    const data = await closeLiveQuestion(null, parsed.sondageId, parsed.questionId);
-    return { success: true, message: "Réponses fermées", data };
+    const result = await closeLiveQuestion(
+      guard.actor,
+      parsed.sondageId,
+      parsed.questionId
+    );
+    return {
+      success: true,
+      message: result.message,
+      data: result.quiz.snapshot,
+      applied: result.applied,
+    };
   } catch (error) {
     if (error instanceof z.ZodError) {
       return { success: false, error: error.errors[0].message };
@@ -1769,24 +1995,29 @@ export async function closeSondageLiveQuestion(
 }
 
 /**
- * Révèle le corrigé d'une question live (après fermeture).
+ * Révèle le corrigé d'une question live (après fermeture) — Web ADMIN uniquement.
  */
 export async function revealSondageLiveQuestionCorrige(
   input: z.infer<typeof LiveQuestionSchema>
 ) {
   try {
-    const guard = await assertAdmin();
+    const guard = await assertAdminLivePilotActor();
     if (!guard.ok) return { success: false, error: guard.error };
     const parsed = LiveQuestionSchema.parse(input);
     const { revealLiveQuestionCorrige } = await import(
       "@/lib/services/sondages/live-pilot"
     );
-    const data = await revealLiveQuestionCorrige(
-      null,
+    const result = await revealLiveQuestionCorrige(
+      guard.actor,
       parsed.sondageId,
       parsed.questionId
     );
-    return { success: true, message: "Corrigé révélé", data };
+    return {
+      success: true,
+      message: result.message,
+      data: result.quiz.snapshot,
+      applied: result.applied,
+    };
   } catch (error) {
     if (error instanceof z.ZodError) {
       return { success: false, error: error.errors[0].message };
@@ -1802,20 +2033,25 @@ export async function revealSondageLiveQuestionCorrige(
 }
 
 /**
- * Ouvre la prochaine question en attente (sans exiger la révélation du corrigé).
+ * Ouvre la prochaine question en attente — Web ADMIN uniquement.
  */
 export async function openNextSondageLiveQuestion(
   input: z.infer<typeof LiveSondageSchema>
 ) {
   try {
-    const guard = await assertAdmin();
+    const guard = await assertAdminLivePilotActor();
     if (!guard.ok) return { success: false, error: guard.error };
     const parsed = LiveSondageSchema.parse(input);
     const { openNextLiveQuestion } = await import(
       "@/lib/services/sondages/live-pilot"
     );
-    const data = await openNextLiveQuestion(null, parsed.sondageId);
-    return { success: true, message: "Question suivante ouverte", data };
+    const result = await openNextLiveQuestion(guard.actor, parsed.sondageId);
+    return {
+      success: true,
+      message: result.message,
+      data: result.quiz.snapshot,
+      applied: result.applied,
+    };
   } catch (error) {
     if (error instanceof z.ZodError) {
       return { success: false, error: error.errors[0].message };

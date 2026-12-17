@@ -60,6 +60,8 @@ type SondageRow = {
   statusLabel?: string;
   statusBadgeKey?: string;
   echeancePassee?: boolean;
+  kind?: string;
+  kindLabel?: string;
   questionCount: number;
   reponseCount: number;
   createdByName: string;
@@ -157,7 +159,9 @@ export default function AdminSondagesPage() {
   const handlePublish = async (id: string) => {
     const res = await publishSondage(id);
     if (res.success) {
-      toast.success(res.message || "Sondage publié");
+      toast.success(
+        "message" in res && res.message ? res.message : "Sondage publié"
+      );
       loadData();
     } else {
       toast.error(res.error || "Erreur");
@@ -168,7 +172,9 @@ export default function AdminSondagesPage() {
     if (!confirm("Clôturer ce sondage ? Les adhérents ne pourront plus modifier leurs réponses.")) return;
     const res = await closeSondage(id);
     if (res.success) {
-      toast.success(res.message || "Sondage clôturé");
+      toast.success(
+        "message" in res && res.message ? res.message : "Sondage clôturé"
+      );
       loadData();
     } else {
       toast.error(res.error || "Erreur");
@@ -187,7 +193,9 @@ export default function AdminSondagesPage() {
     });
 
     if (res.success && res.id) {
-      toast.success(res.message || "Sondage dupliqué");
+      toast.success(
+        "message" in res && res.message ? res.message : "Sondage dupliqué"
+      );
       router.push(`/admin/sondages/${res.id}`);
     } else {
       toast.error(res.error || "Erreur");

@@ -1,10 +1,22 @@
 import { db } from "@/lib/db";
 import { sendSondageInvitationEmail } from "@/lib/mail";
 import { pushAfterInternalNotifications } from "@/lib/services/notifications/push-after-internal-notification";
-import { UserRole, UserStatus, TypeNotification } from "@prisma/client";
+import { UserStatus, TypeNotification } from "@prisma/client";
 import { sondageKindLabel } from "@/lib/sondages";
 
 const EMAIL_DELAY_MS = 2000;
+
+/**
+ * Rôles explicitement couverts par la règle « tout compte actif + fiche adhérent »
+ * (non exclusif : tout autre rôle Actif avec adhérent est aussi inclus).
+ */
+export const SONDAGE_NOTIFY_VERIFIED_ROLES = [
+  "MEMBRE",
+  "ADMIN",
+  "PRESID",
+  "VICEPR",
+  "SECRET",
+] as const;
 
 export type SondageNotificationResult = {
   sentCount: number;
@@ -20,6 +32,11 @@ export type SondageInAppNotifyResult = {
   recipientUserIds: string[];
 };
 
+export type SondagePublicationNotifyResult = {
+  email: SondageNotificationResult;
+  inApp: SondageInAppNotifyResult;
+};
+
 type SondageForNotification = {
   id: string;
   sujet: string;
@@ -27,6 +44,24 @@ type SondageForNotification = {
   dateDebut: Date;
   dateFin: Date;
   kind?: string;
+};
+
+type ActiveAdherentRecipient = {
+  id: string;
+  email: string | null;
+  name: string | null;
+  adherent: {
+    firstname: string;
+    lastname: string;
+    civility: string | null;
+  } | null;
+};
+
+export type SondageEmailDeps = {
+  listRecipients?: () => Promise<ActiveAdherentRecipient[]>;
+  sendEmail?: typeof sendSondageInvitationEmail;
+  /** Délai entre emails (0 en tests). */
+  delayMs?: number;
 };
 
 export type SondageNotifyDeps = {
@@ -45,6 +80,15 @@ export type SondageNotifyDeps = {
   pushAfter?: typeof pushAfterInternalNotifications;
 };
 
+export type SondagePublicationNotifyDeps = {
+  sendEmails?: (
+    sondage: SondageForNotification
+  ) => Promise<SondageNotificationResult>;
+  notifyInApp?: (
+    sondage: SondageForNotification
+  ) => Promise<SondageInAppNotifyResult>;
+};
+
 /**
  * Lien canonique notification → questionnaire (Web / mobile).
  */
@@ -53,12 +97,34 @@ export function sondageNotificationLien(sondageId: string): string {
 }
 
 /**
- * Adhérents actifs (MEMBRE|ADMIN avec fiche adhérent) — public des questionnaires.
+ * Titre de publication selon le type (email + in-app + push).
+ *
+ * @param kind - Sondage | Quiz
+ */
+export function sondagePublicationTitle(
+  kind: string | null | undefined
+): "Nouveau sondage" | "Nouveau quiz" {
+  return kind === "Quiz" ? "Nouveau quiz" : "Nouveau sondage";
+}
+
+/**
+ * Critère destinataire in-app / push : actif + fiche adhérent, tout rôle.
+ *
+ * @param user - Statut et présence d’adhérent
+ */
+export function isEligibleSondageNotifyRecipient(user: {
+  status: string;
+  hasAdherent: boolean;
+}): boolean {
+  return user.status === UserStatus.Actif && user.hasAdherent;
+}
+
+/**
+ * Adhérents actifs (toute rôle) avec fiche adhérent et email — canal email.
  */
 export async function getActiveAdherentsWithEmail() {
   const users = await db.user.findMany({
     where: {
-      role: { in: [UserRole.MEMBRE, UserRole.ADMIN] },
       status: UserStatus.Actif,
       adherent: { isNot: null },
     },
@@ -80,12 +146,12 @@ export async function getActiveAdherentsWithEmail() {
 }
 
 /**
- * Identifiants utilisateurs éligibles à la notif in-app / push (actifs + adhérent).
+ * Identifiants utilisateurs éligibles à la notif in-app / push
+ * (actifs + fiche adhérent, tous rôles).
  */
 export async function listSondageNotifyEligibleUserIds(): Promise<string[]> {
   const users = await db.user.findMany({
     where: {
-      role: { in: [UserRole.MEMBRE, UserRole.ADMIN] },
       status: UserStatus.Actif,
       adherent: { isNot: null },
     },
@@ -113,11 +179,21 @@ function formatUserName(user: {
 /**
  * Envoie l'invitation email au sondage/quiz à tous les adhérents actifs.
  * (Canal email distinct de la notification in-app / push.)
+ *
+ * @param sondage - Campagne publiée
+ * @param deps - Injectables (destinataires fictifs, transport email simulé)
  */
 export async function sendSondageInvitationsToActiveAdherents(
-  sondage: SondageForNotification
+  sondage: SondageForNotification,
+  deps: SondageEmailDeps = {}
 ): Promise<SondageNotificationResult> {
-  const users = await getActiveAdherentsWithEmail();
+  const listRecipients = deps.listRecipients ?? getActiveAdherentsWithEmail;
+  const sendEmail = deps.sendEmail ?? sendSondageInvitationEmail;
+  const delayMs = deps.delayMs ?? EMAIL_DELAY_MS;
+  const publicationTitle = sondagePublicationTitle(sondage.kind);
+  const kindLabel = sondageKindLabel(sondage.kind);
+
+  const users = await listRecipients();
   const result: SondageNotificationResult = {
     sentCount: 0,
     failedCount: 0,
@@ -136,15 +212,22 @@ export async function sendSondageInvitationsToActiveAdherents(
 
   for (let i = 0; i < users.length; i++) {
     const user = users[i]!;
+    if (!user.email?.trim()) {
+      result.skippedCount++;
+      continue;
+    }
     try {
-      const sent = await sendSondageInvitationEmail({
-        email: user.email!,
+      const sent = await sendEmail({
+        email: user.email,
         userName: formatUserName(user),
         sondageSujet: sondage.sujet,
         sondageIntroduction: sondage.introduction,
         dateDebut: sondage.dateDebut,
         dateFin: sondage.dateFin,
         sondageUrl,
+        kind: sondage.kind,
+        publicationTitle,
+        kindLabel,
       });
 
       if (sent) {
@@ -160,8 +243,8 @@ export async function sendSondageInvitationsToActiveAdherents(
       console.error(`Erreur envoi sondage à ${user.email}:`, error);
     }
 
-    if (i < users.length - 1) {
-      await new Promise((resolve) => setTimeout(resolve, EMAIL_DELAY_MS));
+    if (i < users.length - 1 && delayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
     }
   }
 
@@ -180,8 +263,8 @@ export async function notifySondagePublishedInApp(
   deps: SondageNotifyDeps = {}
 ): Promise<SondageInAppNotifyResult> {
   const lien = sondageNotificationLien(sondage.id);
+  const titre = sondagePublicationTitle(sondage.kind);
   const kindLabel = sondageKindLabel(sondage.kind);
-  const titre = `${kindLabel} publié`;
   const message = `${kindLabel} : « ${sondage.sujet} ». Ouvrez pour participer.`;
 
   const listEligible =
@@ -246,8 +329,7 @@ export async function notifySondagePublishedInApp(
     type: TypeNotification.Systeme,
   });
 
-  const push =
-    deps.pushAfter ?? pushAfterInternalNotifications;
+  const push = deps.pushAfter ?? pushAfterInternalNotifications;
   void push(toCreate, { titre, message, lien }).catch(() => {
     /* best-effort */
   });
@@ -258,4 +340,27 @@ export async function notifySondagePublishedInApp(
     skippedIneligibleCount: 0,
     recipientUserIds: toCreate,
   };
+}
+
+/**
+ * Orchestration 1ʳᵉ publication : email puis in-app + push.
+ * Un échec email n’empêche pas la tentative in-app / push.
+ *
+ * @param sondage - Campagne venant de passer en Ouvert
+ * @param deps - Injectables pour tests
+ */
+export async function dispatchSondagePublicationNotifications(
+  sondage: SondageForNotification,
+  deps: SondagePublicationNotifyDeps = {}
+): Promise<SondagePublicationNotifyResult> {
+  const sendEmails =
+    deps.sendEmails ??
+    ((s: SondageForNotification) => sendSondageInvitationsToActiveAdherents(s));
+  const notifyInApp =
+    deps.notifyInApp ??
+    ((s: SondageForNotification) => notifySondagePublishedInApp(s));
+
+  const email = await sendEmails(sondage);
+  const inApp = await notifyInApp(sondage);
+  return { email, inApp };
 }

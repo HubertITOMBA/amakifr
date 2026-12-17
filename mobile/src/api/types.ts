@@ -552,6 +552,12 @@ export type MySurveyLiveDto = {
   phase: MySurveyLivePhase;
   message: string;
   question: MySurveyLiveQuestionDto | null;
+  /** Optionnel — fin de diffusion (toutes questions CorrigeRevele), quiz encore ouvert. */
+  diffusionTerminee?: boolean;
+  /** Optionnel — nombre total de questions (scalaire, sans fuite de contenu futur). */
+  questionsTotal?: number;
+  /** Optionnel — position 1-based dans la séquence serveur (ordre asc). */
+  questionPosition?: number;
 };
 
 export type MySurveyPersonalSyntheseQuestion = {
@@ -614,6 +620,11 @@ export type MySurveyCollectiveResultsDto = {
   totalReponses: number;
   totalAdherentsActifs: number;
   tauxParticipation: number;
+  /**
+   * Effectif à la clôture disponible.
+   * Absent (API ancienne) → ne pas inventer un taux ; traiter comme inconnu côté UI.
+   */
+  effectifHistoriqueDisponible?: boolean;
   generatedAt: string;
   questions: Array<{
     id: string;

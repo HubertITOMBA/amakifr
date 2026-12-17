@@ -1,4 +1,5 @@
 import { authenticatedFetch } from "@/auth/session";
+import { resolveHttpTimeoutMs } from "@/api/http-timeouts";
 import type {
   MyActiveSurveyDto,
   MySurveyAnswerItem,
@@ -9,12 +10,19 @@ import type {
   MySurveysSummaryDto,
 } from "@/api/types";
 
+/** Timeout lecture Sondages (GET) — budget **par tentative** fetch+corps. */
+const SONDAGES_GET_TIMEOUT_MS = resolveHttpTimeoutMs("GET")!;
+
+/** Timeout écriture Sondages (POST) — budget **par tentative** ; timeout ≠ refus. */
+const SONDAGES_POST_TIMEOUT_MS = resolveHttpTimeoutMs("POST")!;
+
 /**
  * GET /api/v1/me/sondages?summary=1 — compteur accueil.
  */
 export async function getMySurveysSummary(): Promise<MySurveysSummaryDto> {
   return authenticatedFetch<MySurveysSummaryDto>(
-    "/api/v1/me/sondages?summary=1"
+    "/api/v1/me/sondages?summary=1",
+    { timeoutMs: SONDAGES_GET_TIMEOUT_MS }
   );
 }
 
@@ -23,7 +31,9 @@ export async function getMySurveysSummary(): Promise<MySurveysSummaryDto> {
  * (compat AMAKI 1.1.1 / bandeau).
  */
 export async function getMyActiveSurveys(): Promise<MySurveysListDto> {
-  return authenticatedFetch<MySurveysListDto>("/api/v1/me/sondages");
+  return authenticatedFetch<MySurveysListDto>("/api/v1/me/sondages", {
+    timeoutMs: SONDAGES_GET_TIMEOUT_MS,
+  });
 }
 
 /**
@@ -31,7 +41,8 @@ export async function getMyActiveSurveys(): Promise<MySurveysListDto> {
  */
 export async function getMyOpenSurveys(): Promise<MySurveysListDto> {
   return authenticatedFetch<MySurveysListDto>(
-    "/api/v1/me/sondages?scope=open"
+    "/api/v1/me/sondages?scope=open",
+    { timeoutMs: SONDAGES_GET_TIMEOUT_MS }
   );
 }
 
@@ -40,7 +51,8 @@ export async function getMyOpenSurveys(): Promise<MySurveysListDto> {
  */
 export async function getMyClosedSurveys(): Promise<MySurveysListDto> {
   return authenticatedFetch<MySurveysListDto>(
-    "/api/v1/me/sondages?scope=closed"
+    "/api/v1/me/sondages?scope=closed",
+    { timeoutMs: SONDAGES_GET_TIMEOUT_MS }
   );
 }
 
@@ -49,7 +61,8 @@ export async function getMyClosedSurveys(): Promise<MySurveysListDto> {
  */
 export async function getMySurvey(id: string): Promise<MySurveyDetailDto> {
   return authenticatedFetch<MySurveyDetailDto>(
-    `/api/v1/me/sondages/${encodeURIComponent(id)}`
+    `/api/v1/me/sondages/${encodeURIComponent(id)}`,
+    { timeoutMs: SONDAGES_GET_TIMEOUT_MS }
   );
 }
 
@@ -60,7 +73,8 @@ export async function getMySurveyPersonalSynthese(
   id: string
 ): Promise<MySurveyPersonalSyntheseDto> {
   return authenticatedFetch<MySurveyPersonalSyntheseDto>(
-    `/api/v1/me/sondages/${encodeURIComponent(id)}/synthese`
+    `/api/v1/me/sondages/${encodeURIComponent(id)}/synthese`,
+    { timeoutMs: SONDAGES_GET_TIMEOUT_MS }
   );
 }
 
@@ -71,7 +85,8 @@ export async function getMySurveyCollectiveResults(
   id: string
 ): Promise<MySurveyCollectiveResultsDto> {
   return authenticatedFetch<MySurveyCollectiveResultsDto>(
-    `/api/v1/me/sondages/${encodeURIComponent(id)}/resultats`
+    `/api/v1/me/sondages/${encodeURIComponent(id)}/resultats`,
+    { timeoutMs: SONDAGES_GET_TIMEOUT_MS }
   );
 }
 
@@ -95,6 +110,7 @@ export async function submitMySurveyAnswers(
         items: input.items,
         mode: input.mode ?? "partial",
       },
+      timeoutMs: SONDAGES_POST_TIMEOUT_MS,
     }
   );
 }

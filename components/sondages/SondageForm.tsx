@@ -445,10 +445,19 @@ export function SondageForm({
       </p>
 
       {addQuestionsOnly && (
-        <div className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-950">
-          Les questions déjà publiées restent inchangées. Les nouvelles questions
-          seront ajoutées à la fin du {kindLabel}. Les adhérents qui ont déjà répondu
-          pourront compléter leur réponse.
+        <div
+          className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-950"
+          role="note"
+        >
+          <p className="font-semibold">
+            {values.kind === "Quiz" ? "Quiz publié" : "Sondage publié"} —
+            Questions verrouillées
+          </p>
+          <p className="mt-1">
+            Les questions déjà publiées restent verrouillées et inchangées. Les
+            nouvelles questions seront ajoutées à la fin du {kindLabel}. Les
+            adhérents qui ont déjà répondu pourront compléter leur réponse.
+          </p>
         </div>
       )}
 

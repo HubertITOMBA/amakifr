@@ -342,6 +342,26 @@ export function isQuestionLiveCorrigeRevele(
 }
 
 /**
+ * Diffusion live terminée = chaque question a atteint CorrigeRevele.
+ *
+ * Distinct de la clôture du Quiz (`status === Cloture`) et des publications
+ * globales (`corrigeVisiblesAdherents` / résultats collectifs).
+ * Une dernière question seulement Fermee ne doit PAS être considérée terminée :
+ * l'administrateur doit encore pouvoir révéler son corrigé.
+ *
+ * @param questions - Questions du quiz (ordre indifférent)
+ * @returns true si la liste est non vide et tous les liveEtat sont CorrigeRevele
+ */
+export function isLiveDiffusionTerminee(
+  questions: Array<{ liveEtat?: string | null }>
+): boolean {
+  if (questions.length === 0) {
+    return false;
+  }
+  return questions.every((q) => (q.liveEtat ?? "EnAttente") === "CorrigeRevele");
+}
+
+/**
  * Sondage complet pour un adhérent = toutes les questions obligatoires répondues.
  * Les facultatives manquantes ne bloquent pas.
  */

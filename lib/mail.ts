@@ -1985,6 +1985,10 @@ export async function sendSondageInvitationEmail(params: {
   dateDebut: Date;
   dateFin: Date;
   sondageUrl: string;
+  /** Sondage | Quiz — adapte le titre / sujet. */
+  kind?: string | null;
+  publicationTitle?: "Nouveau sondage" | "Nouveau quiz";
+  kindLabel?: string;
 }): Promise<boolean> {
   const dateDebutFormatted = params.dateDebut.toLocaleDateString("fr-FR", {
     day: "numeric",
@@ -1997,17 +2001,23 @@ export async function sendSondageInvitationEmail(params: {
     year: "numeric",
   });
 
+  const isQuiz = params.kind === "Quiz";
+  const publicationTitle =
+    params.publicationTitle ?? (isQuiz ? "Nouveau quiz" : "Nouveau sondage");
+  const kindLabel = params.kindLabel ?? (isQuiz ? "quiz" : "sondage");
+  const ctaLabel = isQuiz ? "Répondre au quiz" : "Répondre au sondage";
+
   const introHtml = params.sondageIntroduction
     ? `<p style="margin: 10px 0; color: #666;">${params.sondageIntroduction.replace(/\n/g, "<br>")}</p>`
     : "";
 
   const content = `
-    <h1 style="color: #4a90e2; margin-bottom: 20px; margin-top: 0;">Nouveau sondage</h1>
+    <h1 style="color: #4a90e2; margin-bottom: 20px; margin-top: 0;">${publicationTitle}</h1>
 
     <div style="margin-bottom: 20px;">
       <p style="margin: 10px 0; color: #666;">Bonjour ${params.userName},</p>
       <p style="margin: 10px 0; color: #666;">
-        L'association AMAKI France vous invite à participer à un nouveau sondage.
+        L'association AMAKI France vous invite à participer à un nouveau ${kindLabel}.
         Votre avis nous est précieux pour améliorer nos services.
       </p>
     </div>
@@ -2026,13 +2036,13 @@ export async function sendSondageInvitationEmail(params: {
          target="_blank"
          rel="noopener noreferrer"
          style="display: inline-block; background-color: #2563eb; color: #ffffff; padding: 14px 28px; border-radius: 6px; text-decoration: none; font-weight: bold; font-size: 16px;">
-        Répondre au sondage
+        ${ctaLabel}
       </a>
     </div>
 
     <div style="background-color: #fff3cd; padding: 15px; border-radius: 5px; margin-bottom: 20px; border-left: 4px solid #ffc107;">
       <p style="margin: 0; color: #856404;">
-        <strong>💡 Rappel :</strong> Vous pouvez également accéder au sondage depuis votre page de profil sur le portail adhérent.
+        <strong>💡 Rappel :</strong> Vous pouvez également y accéder depuis votre page de profil sur le portail adhérent.
       </p>
     </div>
 
@@ -2045,7 +2055,7 @@ export async function sendSondageInvitationEmail(params: {
     {
       from: "noreply@amaki.fr",
       to: params.email,
-      subject: `Sondage : ${params.sondageSujet}`,
+      subject: `${publicationTitle} : ${params.sondageSujet}`,
       html: wrapEmailContent(content),
     },
     false

@@ -18,7 +18,6 @@ import { StatusBar } from "expo-status-bar";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import amakiLogo from "@/assets/images/amaki-logo-full.png";
 import { useAuth } from "@/auth/auth-context";
-import { ApiClientError } from "@/api/types";
 import {
   AmakiGradientShell,
   AmakiHeaderIconButton,
@@ -49,6 +48,7 @@ import {
   loginScrollPaddingBottom,
   loginShellPaddingBottom,
   loginWindowAlreadyResizedForKeyboard,
+  mapLoginErrorToMessage,
   nextPasswordVisible,
   passwordVisibilityToggleLabel,
   resolveLoginStatusInset,
@@ -173,6 +173,9 @@ export default function SignInScreen() {
   }, [windowHeight]);
 
   async function onSubmit() {
+    // Anti double-soumission (bouton + returnKey "go")
+    if (loading) return;
+
     setError(null);
     const trimmed = email.trim();
     if (!trimmed || !trimmed.includes("@")) {
@@ -190,15 +193,9 @@ export default function SignInScreen() {
       setPassword("");
     } catch (e) {
       setPassword("");
-      if (e instanceof ApiClientError) {
-        if (e.status === 429) {
-          setError("Trop de tentatives. Réessayez plus tard.");
-        } else {
-          setError(e.message);
-        }
-      } else {
-        setError("Connexion impossible");
-      }
+      // Formulaire reste monté (signIn ne passe plus en status loading) :
+      // le message d’erreur reste visible et accessible (role=alert).
+      setError(mapLoginErrorToMessage(e));
     } finally {
       setLoading(false);
     }

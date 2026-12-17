@@ -8,7 +8,7 @@ import {
   type SondageReponseItemInput,
 } from "@/lib/sondages";
 import { resolveSelfAdherentId } from "@/lib/services/sondages/get-my-surveys";
-import { Prisma, SondageQuestionLiveEtat } from "@prisma/client";
+import { SondageQuestionLiveEtat } from "@prisma/client";
 
 export type SubmitMySurveyAnswersOpts = {
   /**
@@ -17,6 +17,11 @@ export type SubmitMySurveyAnswersOpts = {
    * (course avec closeLiveQuestion / closeSondage).
    */
   afterLiveEtatLocked?: () => Promise<void>;
+  /**
+   * Hook de test : exécuté après commit transactionnel réussi,
+   * avant le calcul de progression (simule exception post-persist).
+   */
+  afterTransactionCommitted?: () => Promise<void> | void;
 };
 
 const ItemSchema = z.object({
@@ -132,6 +137,7 @@ export async function submitMySurveyAnswers(
   requiredTotal: number;
   requiredAnswered: number;
 }> {
+
   const adherentId = await resolveSelfAdherentId(actor);
   const id = String(surveyId ?? "").trim();
   if (!id) throw new ServiceError("VALIDATION_ERROR", "Identifiant invalide");
@@ -197,7 +203,6 @@ export async function submitMySurveyAnswers(
   if (structureError) {
     throw new ServiceError("VALIDATION_ERROR", structureError);
   }
-
   const reponse = await db.$transaction(async (tx) => {
     // 1) Verrouille le sondage : sérialise avec closeSondage (clôture quiz).
     await tx.$queryRaw`
@@ -220,21 +225,40 @@ export async function submitMySurveyAnswers(
     }
     if (fresh.modeEnDirect) {
       const touchedIds = [...touchedQuestionIds];
-      // 2) Verrouille les questions touchées : sérialise avec closeLiveQuestion.
-      const locked = await tx.$queryRaw<
-        Array<{ id: string; liveEtat: SondageQuestionLiveEtat }>
-      >`
-        SELECT id, "liveEtat"
-        FROM sondage_questions
-        WHERE id IN (${Prisma.join(touchedIds)})
-        ORDER BY ordre ASC
-        FOR UPDATE
-      `;
-      if (locked.length !== touchedIds.length) {
+      // 2) Verrouille les questions touchées dans un ordre total déterministe
+      // (`ordre` puis `id`) pour éviter un interblocage si deux transactions
+      // touchent des questions de même `ordre`.
+      // Évite `IN (${Prisma.join(...)})` : sous Next/webpack, le fragment Sql peut
+      // être sérialisé en jsonb → PostgreSQL 42883 (`text = jsonb`).
+      // Chaque verrou utilise `WHERE id = ${id}` (paramètre text, chemin éprouvé).
+      const ordered = await tx.sondageQuestion.findMany({
+        where: { id: { in: touchedIds } },
+        select: { id: true },
+        orderBy: [{ ordre: "asc" }, { id: "asc" }],
+      });
+      if (ordered.length !== touchedIds.length) {
         throw new ServiceError(
           "FORBIDDEN",
           "Cette question n’accepte plus de réponses."
         );
+      }
+      const locked: Array<{ id: string; liveEtat: SondageQuestionLiveEtat }> = [];
+      for (const row of ordered) {
+        const got = await tx.$queryRaw<
+          Array<{ id: string; liveEtat: SondageQuestionLiveEtat }>
+        >`
+          SELECT id, "liveEtat"
+          FROM sondage_questions
+          WHERE id = ${row.id}
+          FOR UPDATE
+        `;
+        if (!got[0]) {
+          throw new ServiceError(
+            "FORBIDDEN",
+            "Cette question n’accepte plus de réponses."
+          );
+        }
+        locked.push(got[0]);
       }
       for (const q of locked) {
         if (q.liveEtat !== SondageQuestionLiveEtat.Ouverte) {
@@ -290,7 +314,7 @@ export async function submitMySurveyAnswers(
             }
           : { reponseId: existing.id },
       });
-      return tx.sondageReponse.update({
+      const updated = await tx.sondageReponse.update({
         where: { id: existing.id },
         data: {
           modifieLe: new Date(),
@@ -305,9 +329,10 @@ export async function submitMySurveyAnswers(
         },
         include: { items: true },
       });
+      return updated;
     }
 
-    return tx.sondageReponse.create({
+    const created = await tx.sondageReponse.create({
       data: {
         sondageId: id,
         adherentId,
@@ -322,7 +347,13 @@ export async function submitMySurveyAnswers(
       },
       include: { items: true },
     });
+    return created;
   });
+
+  // Hook test : exception après persist (réponse déjà en base).
+  if (opts.afterTransactionCommitted) {
+    await opts.afterTransactionCommitted();
+  }
 
   const items: SondageReponseItemInput[] = reponse.items.map((i) => ({
     questionId: i.questionId,

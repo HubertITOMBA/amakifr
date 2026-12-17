@@ -202,7 +202,12 @@ describe("layout accueil", () => {
     expect(layout).toMatch(/tabBarStyle:\s*\{/);
     expect(layout).not.toMatch(/tabBarStyle:\s*\{[^}]*position:\s*["']absolute["']/);
     expect(layout).toMatch(/title:\s*"Mes cotisations"/);
-    expect(layout).toMatch(/tabBarLabel:\s*"Cotisations"/);
+    expect(layout).toMatch(/Cotisations/);
+    expect(layout).toMatch(/tabBarAllowFontScaling:\s*true/);
+    expect(layout).toMatch(/tabBarTotalHeight/);
+    expect(layout).toMatch(/TAB_BAR_ICON_SLOT|iconSlot/);
+    expect(layout).toMatch(/fontScale=\{fontScale\}/);
+    expect(layout).not.toMatch(/marginTop:\s*homeLift/);
     expect(layout).toMatch(/title:\s*"Notifications"/);
   });
 });

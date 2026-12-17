@@ -14,6 +14,11 @@ import {
   LOGIN_HEADER_STATUS_INSET_FLOOR,
   LOGIN_HEADER_VISUAL_BODY,
   LOGIN_HEADER_VISUAL_BODY_COMPACT,
+  LOGIN_ERROR_GENERIC,
+  LOGIN_ERROR_INVALID_CREDENTIALS,
+  LOGIN_ERROR_NETWORK,
+  LOGIN_ERROR_RATE_LIMITED,
+  LOGIN_ERROR_SESSION_EXPIRED,
   LOGIN_HIT_SIZE,
   LOGIN_KEYBOARD_SCROLL_EXTRA,
   LOGIN_LOGO_ELEVATION,
@@ -35,11 +40,13 @@ import {
   loginScrollPaddingBottom,
   loginShellPaddingBottom,
   loginWindowAlreadyResizedForKeyboard,
+  mapLoginErrorToMessage,
   nextPasswordVisible,
   passwordVisibilityToggleLabel,
   resolveLoginStatusInset,
   shouldShowForgotPasswordLink,
 } from "@/features/auth/sign-in-model";
+import { ApiClientError } from "@/api/types";
 
 const srcDir = dirname(fileURLToPath(import.meta.url));
 
@@ -381,7 +388,18 @@ describe("écran sign-in — garde-fous", () => {
     expect(source).toMatch(/await signIn\(trimmed,\s*password\)/);
   });
 
-  it("ne journalise pas le mot de passe ni l’e-mail ; instrumentation retirée", () => {
+  it("mappe les erreurs via mapLoginErrorToMessage (messages persistants)", () => {
+    expect(source).toMatch(/mapLoginErrorToMessage/);
+    expect(source).toMatch(/setError\(mapLoginErrorToMessage\(e\)\)/);
+    expect(source).toMatch(/if \(loading\) return/);
+  });
+
+  it("conserve l’alerte accessible pour les erreurs", () => {
+    expect(source).toMatch(/accessibilityRole="alert"/);
+    expect(source).toMatch(/accessibilityLiveRegion="polite"/);
+  });
+
+  it("ne journalise pas le mot de passe ni l’e-mail ; a11y probe retirée", () => {
     expect(source).not.toMatch(/console\.(log|debug|info|warn|error)\([^)]*password/);
     expect(source).not.toMatch(/console\.(log|debug|info)\(\s*password\s*\)/);
     expect(source).not.toMatch(/console\.(log|debug|info|warn|error)\([^)]*email/);
@@ -439,5 +457,75 @@ describe("écran sign-in — garde-fous", () => {
     expect(onShowBlock.length).toBeGreaterThan(0);
     expect(onShowBlock).not.toMatch(/scrollToEnd/);
     expect(source).toMatch(/function scrollFormTowardSubmit/);
+  });
+});
+
+describe("mapLoginErrorToMessage", () => {
+  it("identifiants incorrects (401 / UNAUTHENTICATED)", () => {
+    expect(
+      mapLoginErrorToMessage(
+        new ApiClientError(401, "UNAUTHENTICATED", "Identifiants invalides")
+      )
+    ).toBe(LOGIN_ERROR_INVALID_CREDENTIALS);
+  });
+
+  it("trop de tentatives (429)", () => {
+    expect(
+      mapLoginErrorToMessage(
+        new ApiClientError(429, "RATE_LIMITED", "Trop de tentatives")
+      )
+    ).toBe(LOGIN_ERROR_RATE_LIMITED);
+  });
+
+  it("réseau / serveur indisponible", () => {
+    expect(
+      mapLoginErrorToMessage(
+        new ApiClientError(0, "NETWORK_ERROR", "Serveur injoignable")
+      )
+    ).toBe(LOGIN_ERROR_NETWORK);
+  });
+
+  it("session expirée", () => {
+    expect(
+      mapLoginErrorToMessage(
+        new ApiClientError(401, "UNAUTHENTICATED", "Session expirée")
+      )
+    ).toBe(LOGIN_ERROR_SESSION_EXPIRED);
+  });
+
+  it("erreur inconnue → générique", () => {
+    expect(mapLoginErrorToMessage(new Error("boom"))).toBe(LOGIN_ERROR_GENERIC);
+    expect(mapLoginErrorToMessage(null)).toBe(LOGIN_ERROR_GENERIC);
+  });
+
+  it("conserve un message serveur métier (ex. FORBIDDEN)", () => {
+    expect(
+      mapLoginErrorToMessage(
+        new ApiClientError(403, "FORBIDDEN", "Votre compte est désactivé.")
+      )
+    ).toBe("Votre compte est désactivé.");
+  });
+});
+
+describe("auth-context — soumission sans démonter sign-in", () => {
+  const authSource = readFileSync(
+    join(srcDir, "../../auth/auth-context.tsx"),
+    "utf8"
+  );
+
+  it("ne passe pas status à loading pendant signIn", () => {
+    const signInFn =
+      authSource.match(
+        /const signIn = useCallback\(async[\s\S]*?\}, \[\]\);/
+      )?.[0] ?? "";
+    expect(signInFn.length).toBeGreaterThan(0);
+    expect(signInFn).not.toMatch(/setStatus\(\s*["']loading["']\s*\)/);
+    expect(signInFn).toMatch(/setStatus\(\s*["']unauthenticated["']\s*\)/);
+    expect(signInFn).toMatch(/setStatus\(\s*["']authenticated["']\s*\)/);
+  });
+
+  it("réserve loading au restoreSession initial", () => {
+    expect(authSource).toMatch(/useState<AuthStatus>\(\s*["']loading["']\s*\)/);
+    expect(authSource).toMatch(/restoreSession/);
   });
 });

@@ -1,6 +1,7 @@
 /**
  * Publication et clôture de sondage/quiz — logique métier (hors Server Actions).
  *
+ * Aligné sur le service livré en production (`origin/main`).
  * Les deps / barrières sont réservées aux tests et ne sont jamais exposées
  * via les actions `"use server"` (un client ne peut pas les injecter).
  */
@@ -11,6 +12,7 @@ import {
   validateSondageDates,
 } from "@/lib/sondages";
 import {
+  dispatchSondagePublicationNotifications,
   notifySondagePublishedInApp,
   sendSondageInvitationsToActiveAdherents,
 } from "@/lib/sondages-notifications";
@@ -111,11 +113,12 @@ export async function publishSondageService(
     };
   }
 
-  const sendInvitations =
-    deps.sendInvitations ?? sendSondageInvitationsToActiveAdherents;
-  const notifyInApp = deps.notifyInApp ?? notifySondagePublishedInApp;
-  const notify = await sendInvitations(sondage);
-  const inApp = await notifyInApp(sondage);
+  // Canaux : email puis in-app/push (échec email n’empêche pas in-app/push).
+  const { email: notify, inApp } =
+    await dispatchSondagePublicationNotifications(sondage, {
+      sendEmails: deps.sendInvitations,
+      notifyInApp: deps.notifyInApp,
+    });
   const emailPart =
     notify.sentCount > 0
       ? ` — ${notify.sentCount} email(s) envoyé(s) aux adhérents actifs`

@@ -5,6 +5,7 @@ import {
   formatSurveyProgress,
   shouldShowHomeSurveyCta,
   sondageErrorMessage,
+  classifySurveySubmitOutcome,
 } from "./sondages-state";
 
 describe("sondages-state", () => {
@@ -34,7 +35,7 @@ describe("sondages-state", () => {
     ).toBe(0);
   });
 
-  it("erreur clôture", () => {
+  it("erreur clôture (load)", () => {
     expect(
       sondageErrorMessage({
         status: 403,
@@ -42,6 +43,69 @@ describe("sondages-state", () => {
         message: "Ce sondage est maintenant clôturé.",
       })
     ).toMatch(/clôturé/i);
+  });
+
+  it("submit 5xx → uncertain (pas échec persist confirmé)", () => {
+    expect(
+      classifySurveySubmitOutcome({
+        status: 500,
+        code: "INTERNAL_ERROR",
+      })
+    ).toBe("uncertain");
+    const msg = sondageErrorMessage(
+      {
+        status: 500,
+        code: "INTERNAL_ERROR",
+        message: "Erreur interne du serveur",
+      },
+      "submit"
+    );
+    expect(msg).toMatch(/pas pu confirmer|Actualisez/i);
+    expect(msg).not.toMatch(/charger les sondages/i);
+  });
+
+  it("submit réseau → uncertain", () => {
+    expect(
+      classifySurveySubmitOutcome({ status: 0, code: "NETWORK_ERROR" })
+    ).toBe("uncertain");
+    expect(
+      sondageErrorMessage(
+        { status: 0, code: "NETWORK_ERROR", message: "x" },
+        "submit"
+      )
+    ).toMatch(/pas pu confirmer|Actualisez/i);
+  });
+
+  it("submit timeout → uncertain (REQUEST_TIMEOUT)", () => {
+    expect(
+      classifySurveySubmitOutcome({ status: 0, code: "REQUEST_TIMEOUT" })
+    ).toBe("uncertain");
+  });
+
+  it("submit 403 → business_rejected", () => {
+    expect(
+      classifySurveySubmitOutcome({ status: 403, code: "FORBIDDEN" })
+    ).toBe("business_rejected");
+    expect(
+      sondageErrorMessage(
+        {
+          status: 403,
+          code: "FORBIDDEN",
+          message: "Cette question n’accepte plus de réponses.",
+        },
+        "submit"
+      )
+    ).toMatch(/n’accepte plus/i);
+  });
+
+  it("succès classifié saved ; reload_after_submit message dédié", () => {
+    expect(classifySurveySubmitOutcome(null)).toBe("saved");
+    expect(
+      sondageErrorMessage(
+        { status: 500, code: "INTERNAL_ERROR", message: "x" },
+        "reload_after_submit"
+      )
+    ).toMatch(/enregistrée/i);
   });
 
   it("CTA accueil visible si count 1", () => {
@@ -53,7 +117,6 @@ describe("sondages-state", () => {
   });
 
   it("CTA accueil absent si sondage clôturé (summary 0)", () => {
-    // Clôturé → hors liste active backend → aCompleterCount = 0
     expect(
       countSurveysToAnswer([{ estComplet: false, modifiable: false }])
     ).toBe(0);

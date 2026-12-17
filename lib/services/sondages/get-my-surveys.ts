@@ -10,13 +10,14 @@ import {
   isSondageVisiblePourAdherent,
   isSurveyCompleteForMember,
   countSurveysToComplete,
+  isLiveDiffusionTerminee,
   isQuestionLiveCorrigeRevele,
   sondageKindLabel,
   sondageQuestionLiveEtatLabel,
   type SondageReponseItemInput,
 } from "@/lib/sondages";
 import { buildSondageSynthese } from "@/lib/sondages-synthese";
-import { UserRole } from "@prisma/client";
+import { SondageStatus, UserStatus } from "@prisma/client";
 
 /**
  * Résout l'adhérent self-service depuis actor.userId.
@@ -31,6 +32,13 @@ export async function resolveSelfAdherentId(actor: AuthContext): Promise<string>
   });
   if (!adherent) {
     throw new ServiceError("NOT_FOUND", "Adhérent introuvable");
+  }
+  const user = await db.user.findUnique({
+    where: { id: actor.userId },
+    select: { status: true },
+  });
+  if (!user || user.status !== UserStatus.Actif) {
+    throw new ServiceError("FORBIDDEN", "Compte inactif");
   }
   return adherent.id;
 }
@@ -94,7 +102,7 @@ type SurveyListRow = {
   introduction: string | null;
   dateDebut: Date;
   dateFin: Date;
-  status: string;
+  status: SondageStatus;
   kind: string;
   modeEnDirect: boolean;
   questions: Array<{
@@ -310,7 +318,144 @@ export type MySurveyLiveDto = {
   phase: MySurveyLivePhase;
   message: string;
   question: MySurveyLiveQuestionDto | null;
+  /**
+   * true ssi mode En direct, quiz ouvert, ≥1 question, toutes en CorrigeRevele.
+   * Optionnel / rétrocompatible — clients anciens ignorent.
+   * Recalculé à chaque GET (ajout d’une question → repasse à false).
+   */
+  diffusionTerminee?: boolean;
+  /**
+   * Nombre total de questions du quiz (scalaire).
+   * Pour « Question N sur T » — ne divulgue ni libellés ni options futures.
+   */
+  questionsTotal?: number;
+  /**
+   * Position 1-based de la question focus dans la séquence `orderBy: { ordre: asc }`
+   * (même référence que le pilotage). Optionnel / rétrocompatible.
+   */
+  questionPosition?: number;
 };
+
+/** Question source pour construction pure du DTO live adhérent. */
+export type MySurveyLiveQuestionSource = {
+  id: string;
+  ordre: number;
+  libelle: string;
+  liveEtat: string;
+  explication?: string | null;
+  options: Array<{
+    id: string;
+    ordre: number;
+    libelle: string;
+    estCorrecte?: boolean | null;
+  }>;
+};
+
+/**
+ * Position 1-based dans la liste déjà triée par ordre asc (pilotage / getMySurvey).
+ *
+ * @param questionsSorted - Questions triées ordre asc
+ * @param focusId - Id de la question focus
+ */
+export function computeLiveQuestionPosition(
+  questionsSorted: Array<{ id: string }>,
+  focusId: string
+): number | null {
+  const idx = questionsSorted.findIndex((q) => q.id === focusId);
+  if (idx < 0) return null;
+  return idx + 1;
+}
+
+/**
+ * Construit le DTO `live` adhérent (fonction de production pure).
+ * Appelée par `getMySurvey` — pas de doublon dans les tests.
+ *
+ * N’expose jamais les questions futures (EnAttente hors focus), leurs options
+ * non focus, ni les corrigés non révélés.
+ *
+ * @param questions - Liste triée ordre asc (comme Prisma orderBy)
+ * @param items - Réponses de l’adhérent
+ */
+export function buildMySurveyLiveDto(
+  questions: MySurveyLiveQuestionSource[],
+  items: Array<{ questionId: string; optionId?: string | null }>
+): MySurveyLiveDto {
+  const ouverte = questions.find((q) => q.liveEtat === "Ouverte");
+  const derniereDiffusée = [...questions]
+    .reverse()
+    .find(
+      (q) => q.liveEtat === "Fermee" || q.liveEtat === "CorrigeRevele"
+    );
+  const focus = ouverte ?? derniereDiffusée ?? null;
+  const questionsTotal = questions.length;
+  const diffusionTerminee = isLiveDiffusionTerminee(questions);
+
+  if (!focus) {
+    return {
+      phase: "attente",
+      message: "En attente de la prochaine question",
+      question: null,
+      diffusionTerminee,
+      questionsTotal,
+    };
+  }
+
+  const questionPosition =
+    computeLiveQuestionPosition(questions, focus.id) ?? undefined;
+  const monOptionId =
+    items.find((i) => i.questionId === focus.id)?.optionId ?? null;
+  const reveal = isQuestionLiveCorrigeRevele(focus.liveEtat);
+  const correctOpt = focus.options.find((o) => o.estCorrecte);
+  const chosenOk =
+    reveal && correctOpt && monOptionId
+      ? monOptionId === correctOpt.id
+      : null;
+
+  let phase: MySurveyLivePhase = "attente";
+  let message = "En attente de la prochaine question";
+  if (focus.liveEtat === "Ouverte") {
+    phase = "question_ouverte";
+    message = monOptionId
+      ? "Réponse enregistrée — vous pouvez encore modifier"
+      : "Choisissez une réponse";
+  } else if (focus.liveEtat === "Fermee") {
+    phase = "question_fermee";
+    message = "Réponses fermées — en attente de la suite";
+  } else if (focus.liveEtat === "CorrigeRevele") {
+    phase = "corrige_question";
+    message = diffusionTerminee
+      ? "Les questions sont terminées. Le Quiz n'est pas encore clôturé."
+      : "Corrigé de la question";
+  }
+
+  return {
+    phase,
+    message,
+    diffusionTerminee,
+    questionsTotal,
+    questionPosition,
+    question: {
+      id: focus.id,
+      ordre: focus.ordre,
+      libelle: focus.libelle,
+      liveEtat: focus.liveEtat,
+      liveEtatLabel: sondageQuestionLiveEtatLabel(focus.liveEtat),
+      options: focus.options.map((o) => ({
+        id: o.id,
+        ordre: o.ordre,
+        libelle: o.libelle,
+      })),
+      monOptionId,
+      ...(reveal
+        ? {
+            estCorrecte: chosenOk,
+            bonneReponse: correctOpt?.libelle ?? null,
+            explication: focus.explication?.trim() || null,
+          }
+        : {}),
+    },
+  };
+}
 
 export type MySurveyDetailDto = {
   id: string;
@@ -529,12 +674,19 @@ export async function getMySurvey(
       };
     } else {
       vue = "non_repondu";
+      // Questions exposées pour consultation (corrigé publié → Sans réponse + corrigé).
+      // Score inchangé : null en l’absence de participation.
+      const questionsAbsentes = buildPersonalSyntheseQuestions(
+        sondage.questions,
+        [],
+        corrigePublie
+      );
       synthesePersonnelle = {
         sondageId: sondage.id,
         sujet: sondage.sujet,
         aRepondu: false,
         message: "Vous n’avez pas répondu",
-        questions: [],
+        questions: questionsAbsentes,
         soumiseLe: null,
         modifieLe: null,
         corrigePublie,
@@ -544,68 +696,7 @@ export async function getMySurvey(
   } else if (modeEnDirect) {
     // Quiz En direct : jamais de formulaire classique multi-questions (compat 1.1.1).
     vue = "en_direct";
-    const ouverte = sondage.questions.find((q) => q.liveEtat === "Ouverte");
-    const derniereDiffusée = [...sondage.questions]
-      .reverse()
-      .find(
-        (q) => q.liveEtat === "Fermee" || q.liveEtat === "CorrigeRevele"
-      );
-
-    const focus = ouverte ?? derniereDiffusée ?? null;
-    if (!focus) {
-      live = {
-        phase: "attente",
-        message: "En attente de la prochaine question",
-        question: null,
-      };
-    } else {
-      const monOptionId =
-        items.find((i) => i.questionId === focus.id)?.optionId ?? null;
-      const reveal = isQuestionLiveCorrigeRevele(focus.liveEtat);
-      const correctOpt = focus.options.find((o) => o.estCorrecte);
-      const chosenOk =
-        reveal && correctOpt && monOptionId
-          ? monOptionId === correctOpt.id
-          : null;
-      let phase: MySurveyLivePhase = "attente";
-      let message = "En attente de la prochaine question";
-      if (focus.liveEtat === "Ouverte") {
-        phase = "question_ouverte";
-        message = monOptionId
-          ? "Réponse enregistrée — vous pouvez encore modifier"
-          : "Choisissez une réponse";
-      } else if (focus.liveEtat === "Fermee") {
-        phase = "question_fermee";
-        message = "Réponses fermées — en attente de la suite";
-      } else if (focus.liveEtat === "CorrigeRevele") {
-        phase = "corrige_question";
-        message = "Corrigé de la question";
-      }
-      live = {
-        phase,
-        message,
-        question: {
-          id: focus.id,
-          ordre: focus.ordre,
-          libelle: focus.libelle,
-          liveEtat: focus.liveEtat,
-          liveEtatLabel: sondageQuestionLiveEtatLabel(focus.liveEtat),
-          options: focus.options.map((o) => ({
-            id: o.id,
-            ordre: o.ordre,
-            libelle: o.libelle,
-          })),
-          monOptionId,
-          ...(reveal
-            ? {
-                estCorrecte: chosenOk,
-                bonneReponse: correctOpt?.libelle ?? null,
-                explication: focus.explication?.trim() || null,
-              }
-            : {}),
-        },
-      };
-    }
+    live = buildMySurveyLiveDto(sondage.questions, items);
   }
 
   // En direct ouvert : questions [] — un client 1.1.1 ne peut pas afficher le formulaire classique.
@@ -732,7 +823,11 @@ export async function getMySurveyPersonalSynthese(
       sujet: sondage.sujet,
       aRepondu: false,
       message: "Vous n’avez pas répondu",
-      questions: [],
+      questions: buildPersonalSyntheseQuestions(
+        sondage.questions,
+        [],
+        corrigePublie
+      ),
       soumiseLe: null,
       modifieLe: null,
       corrigePublie,
@@ -780,7 +875,9 @@ export type MySurveyCollectiveResultsDto = {
   sujet: string;
   totalReponses: number;
   totalAdherentsActifs: number;
+  /** 0 si l’effectif à la clôture n’est pas conservé (voir flag). */
   tauxParticipation: number;
+  effectifHistoriqueDisponible: boolean;
   generatedAt: string;
   questions: Array<{
     id: string;
@@ -859,22 +956,14 @@ export async function getMySurveyCollectiveResults(
     );
   }
 
-  const totalAdherentsActifs = await db.adherent.count({
-    where: {
-      User: {
-        status: "Actif",
-        role: { in: [UserRole.MEMBRE, UserRole.ADMIN] },
-      },
-    },
-  });
-
   const synthese = buildSondageSynthese({
     sondageId: sondage.id,
     sujet: sondage.sujet,
     dateDebut: sondage.dateDebut,
     dateFin: sondage.dateFin,
     status: sondage.status,
-    totalAdherentsActifs,
+    totalAdherentsActifs: 0,
+    effectifHistoriqueDisponible: false,
     questions: sondage.questions,
     reponses: sondage.reponses,
   });
@@ -884,7 +973,8 @@ export async function getMySurveyCollectiveResults(
     sujet: synthese.sujet,
     totalReponses: synthese.totalReponses,
     totalAdherentsActifs: synthese.totalAdherentsActifs,
-    tauxParticipation: synthese.tauxParticipation,
+    tauxParticipation: synthese.tauxParticipation ?? 0,
+    effectifHistoriqueDisponible: synthese.effectifHistoriqueDisponible,
     generatedAt: synthese.generatedAt.toISOString(),
     questions: synthese.questions.map((q) => ({
       id: q.id,

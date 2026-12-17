@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AccessibilityInfo,
   Alert,
   AppState,
   Pressable,
@@ -8,6 +9,7 @@ import {
   Text,
   TextInput,
   View,
+  type LayoutChangeEvent,
 } from "react-native";
 import { useFocusEffect, useLocalSearchParams, router } from "expo-router";
 import {
@@ -16,10 +18,55 @@ import {
   submitMySurveyAnswers,
 } from "@/api/sondages";
 import {
+  classifySurveySubmitOutcome,
   formatSurveyPeriod,
   formatSurveyProgress,
   sondageErrorMessage,
 } from "@/api/sondages-state";
+import {
+  createLoadingGate,
+  decideCollectiveFailure,
+  decideCollectiveSuccess,
+  shouldCommitLoadError,
+  shouldCommitSurveyDetail,
+} from "@/api/sondages-detail-sync";
+import { createLivePollController } from "@/api/sondages-live-poll-controller";
+import {
+  isLiveSnapshotRegression,
+  shouldApplySurveyFetch,
+  shouldClearCollectiveResults,
+  shouldShowSyncDegraded,
+} from "@/api/sondages-live-sync";
+import {
+  canSubmitLiveAnswer,
+  canWriteLiveReconcile,
+  classifyLiveSubmitAftermath,
+  clearLiveSelectionMap,
+  createLiveSubmitOpId,
+  effectiveConfirmedOptionId,
+  formatLiveQuestionProgress,
+  isLiveSelectionDirty,
+  liveStatusMessage,
+  liveSubmitLabel,
+  nextLiveScrollRequest,
+  purgeUnconfirmedLiveSelection,
+  resolveReconcileAfterDetail,
+  shouldExecuteLiveScroll,
+  shouldPurgeLocalLiveSelection,
+  shouldReleaseSavingLock,
+  shouldScrollToNewLiveQuestion,
+  validateLiveSubmitBeforePost,
+  type LiveReconcileState,
+  type LiveSubmitOpContext,
+} from "@/api/sondages-live-ux";
+import {
+  closedParticipationMessage,
+  closedQuestionVerdictLabel,
+  shouldShowStandaloneSansReponse,
+  collectiveAccessState,
+  surveyContentKindLabel,
+} from "@/api/sondages-closed-ux";
+import { formatCollectiveEffectifLabels } from "@/api/sondages-collective-display";
 import {
   ApiClientError,
   type MySurveyAnswerItem,
@@ -44,6 +91,7 @@ type ChoiceKind = "radio" | "checkbox";
 /**
  * Ligne de choix alignée Web : radio (unique) ou checkbox (multiple).
  * Indicateur + texte (pas uniquement la couleur).
+ * Live : pastilles « Enregistrée » / « Non enregistré » en plus du style.
  */
 function ChoiceRow({
   label,
@@ -51,27 +99,43 @@ function ChoiceRow({
   kind,
   disabled,
   onPress,
+  statusHint,
 }: {
   label: string;
   selected: boolean;
   kind: ChoiceKind;
   disabled?: boolean;
   onPress: () => void;
+  /** Pastille textuelle (live) — ne repose pas uniquement sur la couleur. */
+  statusHint?: "confirmed" | "pending" | null;
 }) {
+  const a11yLabel =
+    statusHint === "confirmed"
+      ? `${label}. Réponse enregistrée`
+      : statusHint === "pending"
+        ? `${label}. Choix non enregistré`
+        : label;
   return (
     <Pressable
       disabled={disabled}
       onPress={onPress}
       accessibilityRole={kind === "radio" ? "radio" : "checkbox"}
       accessibilityState={{ checked: selected, disabled: Boolean(disabled) }}
-      accessibilityLabel={label}
-      style={[styles.choiceRow, selected && styles.choiceRowSelected]}
+      accessibilityLabel={a11yLabel}
+      style={[
+        styles.choiceRow,
+        selected && styles.choiceRowSelected,
+        statusHint === "confirmed" && styles.choiceRowConfirmed,
+        statusHint === "pending" && styles.choiceRowPending,
+      ]}
       hitSlop={4}
     >
       <View
         style={[
           kind === "radio" ? styles.radioOuter : styles.checkOuter,
           selected && styles.controlSelected,
+          statusHint === "confirmed" && styles.controlConfirmed,
+          statusHint === "pending" && styles.controlPending,
         ]}
       >
         {selected ? (
@@ -82,7 +146,15 @@ function ChoiceRow({
           )
         ) : null}
       </View>
-      <Text style={styles.choiceLabel}>{label}</Text>
+      <View style={styles.choiceTextCol}>
+        <Text style={styles.choiceLabel}>{label}</Text>
+        {statusHint === "confirmed" ? (
+          <Text style={styles.choiceHint}>Enregistrée</Text>
+        ) : null}
+        {statusHint === "pending" ? (
+          <Text style={styles.choiceHintPending}>Non enregistré</Text>
+        ) : null}
+      </View>
     </Pressable>
   );
 }
@@ -198,6 +270,7 @@ function CollectiveResultsBlock({
 }: {
   data: MySurveyCollectiveResultsDto;
 }) {
+  const effectif = formatCollectiveEffectifLabels(data);
   return (
     <View style={styles.collectiveBlock}>
       <View style={styles.collectiveHeader}>
@@ -208,13 +281,9 @@ function CollectiveResultsBlock({
       </View>
       <View style={styles.participationSummary}>
         <Text style={styles.participationLabel}>Participation</Text>
-        <Text style={styles.participationValue}>
-          {data.totalReponses} réponse(s) / {data.totalAdherentsActifs}{" "}
-          adhérent(s) actifs
-        </Text>
-        <Text style={styles.participationRate}>
-          {data.tauxParticipation} %
-        </Text>
+        <Text style={styles.participationValue}>{effectif.reponsesLine}</Text>
+        <Text style={styles.participationValue}>{effectif.effectifLine}</Text>
+        <Text style={styles.participationRate}>{effectif.tauxLine}</Text>
       </View>
       {data.questions.map((q) => (
         <Card key={q.id} style={styles.collectiveCard}>
@@ -266,6 +335,41 @@ function PersonalSyntheseHeader() {
 }
 
 /**
+ * Accès rapides post-clôture (ancres).
+ */
+function ClosedQuickAccess({
+  collectivePublished,
+  onPersonal,
+  onCollective,
+}: {
+  collectivePublished: boolean;
+  onPersonal: () => void;
+  onCollective: () => void;
+}) {
+  const collective = collectiveAccessState(collectivePublished);
+  return (
+    <View style={styles.quickAccessRow}>
+      <SecondaryButton
+        label="Ma synthèse"
+        onPress={onPersonal}
+        style={styles.quickAccessBtn}
+      />
+      <View style={styles.quickAccessCol}>
+        <SecondaryButton
+          label={collective.label}
+          onPress={onCollective}
+          disabled={!collective.enabled}
+          style={styles.quickAccessBtn}
+        />
+        {collective.hint ? (
+          <Text style={styles.quickAccessHint}>{collective.hint}</Text>
+        ) : null}
+      </View>
+    </View>
+  );
+}
+
+/**
  * Questionnaire mobile — types Web (choix, texte, matrice).
  */
 export default function SondageDetailScreen() {
@@ -276,80 +380,375 @@ export default function SondageDetailScreen() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [showRefreshAction, setShowRefreshAction] = useState(false);
+  const [syncDegraded, setSyncDegraded] = useState(false);
   const [items, setItems] = useState<MySurveyAnswerItem[]>([]);
   const liveSelectedRef = useRef<Record<string, string>>({});
+  const savingRef = useRef(false);
+  const fetchGenerationRef = useRef(0);
+  const pollFailRef = useRef(0);
+  const detailRef = useRef<MySurveyDetailDto | null>(null);
+  const screenAliveRef = useRef(true);
+  const loadingGateRef = useRef(createLoadingGate());
+  const pollControllerRef = useRef<ReturnType<
+    typeof createLivePollController
+  > | null>(null);
+  const scrollRef = useRef<ScrollView>(null);
+  const questionTitleYRef = useRef(0);
+  const personalAnchorYRef = useRef(0);
+  const collectiveAnchorYRef = useRef(0);
+  const lastScrolledQuestionIdRef = useRef<string | null>(null);
+  const scrollTokenRef = useRef(0);
+  const liveReconcileRef = useRef<LiveReconcileState>({ kind: "idle" });
+  const savingOpIdRef = useRef<string | null>(null);
+  /** Epoch UI live : Quiz / question / démontage — pas les GET poll. */
+  const liveUiEpochRef = useRef(0);
   const [, setLiveTick] = useState(0);
+  const [liveReconcile, setLiveReconcile] = useState<LiveReconcileState>({
+    kind: "idle",
+  });
 
-  const load = useCallback(async () => {
-    if (!id) return;
-    setLoading(true);
-    setError(null);
-    try {
-      const data = await getMySurvey(id);
-      setDetail(data);
-      setItems(data.maReponse?.items ?? []);
-      if (data.resultatsCollectifsPublies) {
-        try {
-          setCollective(await getMySurveyCollectiveResults(id));
-        } catch {
-          setCollective(null);
-        }
-      } else {
-        setCollective(null);
+  const setLiveReconcileState = useCallback((next: LiveReconcileState) => {
+    liveReconcileRef.current = next;
+    setLiveReconcile(next);
+  }, []);
+
+  const trySetLiveReconcile = useCallback(
+    (next: LiveReconcileState, aftermath: "apply_full" | "apply_same_question_closed" | "discard_ui") => {
+      if (!canWriteLiveReconcile(next, liveReconcileRef.current, aftermath)) {
+        return false;
       }
-    } catch (e) {
-      setError(
-        e instanceof ApiClientError
-          ? sondageErrorMessage(e)
-          : "Impossible de charger le sondage"
-      );
-    } finally {
-      setLoading(false);
+      setLiveReconcileState(next);
+      return true;
+    },
+    [setLiveReconcileState]
+  );
+
+  useEffect(() => {
+    screenAliveRef.current = true;
+    return () => {
+      screenAliveRef.current = false;
+    };
+  }, []);
+
+  // Changement de Quiz (param id) : reset sélection / reconcile / scroll.
+  useEffect(() => {
+    liveSelectedRef.current = {};
+    lastScrolledQuestionIdRef.current = null;
+    scrollTokenRef.current += 1;
+    liveUiEpochRef.current += 1;
+    setLiveReconcileState({ kind: "idle" });
+    setLiveTick((n) => n + 1);
+  }, [id, setLiveReconcileState]);
+
+  // Scroll : déclenché par changement d’id question (pas seulement onLayout).
+  useEffect(() => {
+    const qid = detail?.live?.question?.id ?? null;
+    const surveyId = detail?.id ?? id;
+    if (!qid || !surveyId) return;
+    if (
+      !shouldScrollToNewLiveQuestion(lastScrolledQuestionIdRef.current, qid)
+    ) {
+      return;
     }
-  }, [id]);
+    const { token, request } = nextLiveScrollRequest({
+      prevToken: scrollTokenRef.current,
+      surveyId,
+      questionId: qid,
+    });
+    scrollTokenRef.current = token;
+    lastScrolledQuestionIdRef.current = qid;
+    const run = () => {
+      if (
+        !shouldExecuteLiveScroll({
+          request,
+          latestToken: scrollTokenRef.current,
+          screenAlive: screenAliveRef.current,
+          currentSurveyId: detailRef.current?.id ?? id,
+          currentQuestionId: detailRef.current?.live?.question?.id ?? null,
+        })
+      ) {
+        return;
+      }
+      const y = Math.max(0, questionTitleYRef.current - 8);
+      scrollRef.current?.scrollTo({ y, animated: true });
+      void AccessibilityInfo.announceForAccessibility("Nouvelle question");
+    };
+    requestAnimationFrame(() => {
+      requestAnimationFrame(run);
+    });
+  }, [detail?.live?.question?.id, detail?.id, id]);
+
+  const applyDetail = useCallback(
+    async (
+      data: MySurveyDetailDto,
+      opts?: { syncAnswers?: boolean; generation?: number }
+    ) => {
+      const generation = opts?.generation ?? fetchGenerationRef.current;
+      if (
+        !shouldCommitSurveyDetail({
+          responseGeneration: generation,
+          currentGeneration: fetchGenerationRef.current,
+          responseSurveyId: data.id,
+          expectedSurveyId: id ?? data.id,
+          screenAlive: screenAliveRef.current,
+        })
+      ) {
+        return;
+      }
+
+      const prev = detailRef.current;
+      if (prev?.modeEnDirect && data.modeEnDirect) {
+        const prevLive = prev.live?.question
+          ? [
+              {
+                id: prev.live.question.id,
+                liveEtat: prev.live.question.liveEtat,
+              },
+            ]
+          : [];
+        const nextLive = data.live?.question
+          ? [
+              {
+                id: data.live.question.id,
+                liveEtat: data.live.question.liveEtat,
+              },
+            ]
+          : [];
+        if (isLiveSnapshotRegression(prevLive, nextLive)) {
+          return;
+        }
+      }
+
+      const prevQid = prev?.live?.question?.id ?? null;
+      const liveQ = data.live?.question ?? null;
+      const phase = data.live?.phase ?? null;
+
+      // Clôture / disparition du live : vider les sélections locales.
+      if (prev?.live && !data.live) {
+        const cleared = clearLiveSelectionMap(liveSelectedRef.current);
+        if (cleared.changed) {
+          liveSelectedRef.current = cleared.next;
+          setLiveTick((n) => n + 1);
+        }
+      }
+
+      // Changement de question : purger l’ancienne sélection non confirmée.
+      if (prevQid && liveQ && prevQid !== liveQ.id) {
+        liveUiEpochRef.current += 1;
+        const purgedPrev = purgeUnconfirmedLiveSelection(
+          liveSelectedRef.current,
+          prevQid,
+          prev?.live?.question?.monOptionId ?? null
+        );
+        if (purgedPrev.changed) {
+          liveSelectedRef.current = purgedPrev.next;
+          setLiveTick((n) => n + 1);
+        }
+      } else if (prevQid && !liveQ) {
+        liveUiEpochRef.current += 1;
+      }
+
+      detailRef.current = data;
+      setDetail(data);
+      pollControllerRef.current?.setDetailHint({
+        modeEnDirect: Boolean(data.modeEnDirect),
+        modifiable: Boolean(data.modifiable),
+      });
+
+      // Purge choix locaux non confirmés (poll / load / foreground sync).
+      if (liveQ && shouldPurgeLocalLiveSelection(phase)) {
+        const purged = purgeUnconfirmedLiveSelection(
+          liveSelectedRef.current,
+          liveQ.id,
+          liveQ.monOptionId
+        );
+        if (purged.changed) {
+          liveSelectedRef.current = purged.next;
+          setLiveTick((n) => n + 1);
+        }
+      }
+
+      const nextReconcile = resolveReconcileAfterDetail({
+        reconcile: liveReconcileRef.current,
+        questionId: liveQ?.id ?? null,
+        monOptionId: liveQ?.monOptionId ?? null,
+        phase,
+      });
+      if (
+        JSON.stringify(nextReconcile) !==
+        JSON.stringify(liveReconcileRef.current)
+      ) {
+        setLiveReconcileState(nextReconcile);
+      }
+
+      if (opts?.syncAnswers !== false) {
+        setItems(data.maReponse?.items ?? []);
+      }
+      if (shouldClearCollectiveResults(data)) {
+        setCollective(null);
+      } else if (data.resultatsCollectifsPublies) {
+        const surveyId = data.id;
+        try {
+          const results = await getMySurveyCollectiveResults(surveyId);
+          const decision = decideCollectiveSuccess({
+            responseGeneration: generation,
+            currentGeneration: fetchGenerationRef.current,
+            responseSurveyId: surveyId,
+            currentSurveyId: detailRef.current?.id,
+            currentResultatsPublies:
+              detailRef.current?.resultatsCollectifsPublies,
+            results,
+            screenAlive: screenAliveRef.current,
+          });
+          if (decision.action === "set") {
+            setCollective(results);
+          } else if (decision.action === "clear") {
+            setCollective(null);
+          }
+        } catch {
+          const decision = decideCollectiveFailure({
+            responseGeneration: generation,
+            currentGeneration: fetchGenerationRef.current,
+            responseSurveyId: surveyId,
+            currentSurveyId: detailRef.current?.id,
+            currentResultatsPublies:
+              detailRef.current?.resultatsCollectifsPublies,
+            screenAlive: screenAliveRef.current,
+          });
+          if (decision.action === "clear") {
+            setCollective(null);
+          }
+        }
+      }
+    },
+    [id, setLiveReconcileState]
+  );
+
+  const load = useCallback(
+    async (opts?: { throwOnError?: boolean; clearBanner?: boolean }) => {
+      if (!id) return;
+      const generation = ++fetchGenerationRef.current;
+      loadingGateRef.current.begin();
+      setLoading(true);
+      if (opts?.clearBanner !== false) {
+        setError(null);
+        setShowRefreshAction(false);
+      }
+      try {
+        const data = await getMySurvey(id);
+        if (
+          !shouldCommitSurveyDetail({
+            responseGeneration: generation,
+            currentGeneration: fetchGenerationRef.current,
+            responseSurveyId: data.id,
+            expectedSurveyId: id,
+            screenAlive: screenAliveRef.current,
+          })
+        ) {
+          return;
+        }
+        await applyDetail(data, { generation });
+        if (!shouldApplySurveyFetch(generation, fetchGenerationRef.current)) {
+          return;
+        }
+        pollFailRef.current = 0;
+        setSyncDegraded(false);
+        setError(null);
+        setShowRefreshAction(false);
+      } catch (e) {
+        if (opts?.throwOnError) {
+          throw e;
+        }
+        if (!shouldCommitLoadError(generation, fetchGenerationRef.current)) {
+          return;
+        }
+        setError(
+          e instanceof ApiClientError
+            ? sondageErrorMessage(e)
+            : "Impossible de charger le sondage"
+        );
+      } finally {
+        if (loadingGateRef.current.end()) {
+          setLoading(false);
+        }
+      }
+    },
+    [id, applyDetail]
+  );
 
   useEffect(() => {
     void load();
   }, [load]);
 
-  const livePollRef = useRef({ modeEnDirect: false, modifiable: false });
-  useEffect(() => {
-    livePollRef.current = {
-      modeEnDirect: Boolean(detail?.modeEnDirect),
-      modifiable: Boolean(detail?.modifiable),
-    };
-  }, [detail?.modeEnDirect, detail?.modifiable]);
-
-  // Actualisation auto du quiz En direct tant que l'écran est au premier plan.
+  // Actualisation auto : rapide si ouvert, lente après clôture (publications).
   useFocusEffect(
     useCallback(() => {
       if (!id) return undefined;
-      let alive = true;
-      const tick = () => {
-        if (!alive) return;
-        if (AppState.currentState !== "active") return;
-        if (!livePollRef.current.modeEnDirect || !livePollRef.current.modifiable) {
-          return;
-        }
-        void getMySurvey(id)
-          .then((data) => {
-            if (!alive) return;
-            setDetail(data);
-          })
-          .catch(() => {
-            /* garde l'état courant */
-          });
-      };
-      const interval = setInterval(tick, 2500);
+      screenAliveRef.current = true;
+
+      const controller = createLivePollController({
+        isAppActive: () => AppState.currentState === "active",
+        onTick: async () => {
+          const generation = ++fetchGenerationRef.current;
+          try {
+            const data = await getMySurvey(id);
+            if (
+              !shouldCommitSurveyDetail({
+                responseGeneration: generation,
+                currentGeneration: fetchGenerationRef.current,
+                responseSurveyId: data.id,
+                expectedSurveyId: id,
+                screenAlive: screenAliveRef.current,
+              })
+            ) {
+              return;
+            }
+            await applyDetail(data, {
+              syncAnswers: !savingRef.current,
+              generation,
+            });
+            if (!shouldApplySurveyFetch(generation, fetchGenerationRef.current)) {
+              return;
+            }
+            pollFailRef.current = 0;
+            setSyncDegraded(false);
+          } catch {
+            pollFailRef.current += 1;
+            if (shouldShowSyncDegraded(pollFailRef.current)) {
+              setSyncDegraded(true);
+            }
+          }
+        },
+      });
+
+      pollControllerRef.current = controller;
+      const current = detailRef.current;
+      controller.setDetailHint(
+        current
+          ? {
+              modeEnDirect: Boolean(current.modeEnDirect),
+              modifiable: Boolean(current.modifiable),
+            }
+          : null
+      );
+      controller.start();
+
       const sub = AppState.addEventListener("change", (state) => {
-        if (state === "active") tick();
+        if (state === "active") {
+          controller.onAppActive();
+        }
       });
       return () => {
-        alive = false;
-        clearInterval(interval);
+        screenAliveRef.current = false;
+        fetchGenerationRef.current += 1;
+        controller.stop();
+        if (pollControllerRef.current === controller) {
+          pollControllerRef.current = null;
+        }
         sub.remove();
       };
-    }, [id])
+    }, [id, applyDetail])
   );
 
   const byQuestion = useMemo(() => {
@@ -409,8 +808,11 @@ export default function SondageDetailScreen() {
       Alert.alert("Sondage clôturé", "Ce sondage est maintenant clôturé.");
       return;
     }
+    if (savingRef.current) return;
+    savingRef.current = true;
     setSaving(true);
     setError(null);
+    setShowRefreshAction(false);
     try {
       const res = await submitMySurveyAnswers(id, { items, mode });
       if (mode === "complete" || res.estComplet) {
@@ -422,15 +824,30 @@ export default function SondageDetailScreen() {
           "Brouillon enregistré",
           "Vous pourrez terminer plus tard."
         );
-        await load();
+        try {
+          await load({ throwOnError: true, clearBanner: false });
+        } catch (reloadErr) {
+          setShowRefreshAction(true);
+          setError(
+            reloadErr instanceof ApiClientError
+              ? sondageErrorMessage(reloadErr, "reload_after_submit")
+              : "Réponse enregistrée, mais l'écran n'a pas pu être actualisé. Utilisez Actualiser pour vérifier."
+          );
+        }
       }
     } catch (e) {
-      setError(
-        e instanceof ApiClientError
-          ? sondageErrorMessage(e)
-          : "Enregistrement impossible"
-      );
+      if (e instanceof ApiClientError) {
+        const outcome = classifySurveySubmitOutcome(e);
+        setShowRefreshAction(outcome === "uncertain");
+        setError(sondageErrorMessage(e, "submit"));
+      } else {
+        setShowRefreshAction(true);
+        setError(
+          "Résultat d'enregistrement incertain. Actualisez pour vérifier votre réponse avant de réessayer."
+        );
+      }
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   }
@@ -452,14 +869,63 @@ export default function SondageDetailScreen() {
   if (vue === "en_direct" || (detail.modeEnDirect && detail.modifiable)) {
     const q = live?.question ?? null;
     const ouverte = live?.phase === "question_ouverte";
-    const selectedId = liveSelectedRef.current[q?.id ?? ""] ?? q?.monOptionId ?? null;
+    const confirmedEffective = effectiveConfirmedOptionId({
+      monOptionId: q?.monOptionId ?? null,
+      reconcile: liveReconcile,
+      questionId: q?.id ?? null,
+    });
+    const selectedId =
+      liveSelectedRef.current[q?.id ?? ""] ?? confirmedEffective ?? null;
+    const dirty = isLiveSelectionDirty(selectedId, confirmedEffective);
+    const progressLabel = q
+      ? formatLiveQuestionProgress({
+          ordre: q.ordre,
+          questionPosition: live?.questionPosition,
+          questionsTotal: live?.questionsTotal,
+        })
+      : null;
+    const statusMsg = liveStatusMessage({
+      phase: live?.phase,
+      serverMessage: live?.message,
+      monOptionId: confirmedEffective,
+      dirty,
+      reconcile: liveReconcile,
+      diffusionTerminee: live?.diffusionTerminee,
+      syncDegraded: false,
+    });
+    const submitEnabled = canSubmitLiveAnswer({
+      ouverte,
+      saving,
+      selectedId,
+      monOptionId: confirmedEffective,
+      reconcile: liveReconcile,
+    });
+    const choicesDisabled =
+      !ouverte || saving || liveReconcile.kind !== "idle";
+
+    const onQuestionCardLayout = (e: LayoutChangeEvent) => {
+      questionTitleYRef.current = e.nativeEvent.layout.y;
+    };
 
     return (
       <ScrollView
+        ref={scrollRef}
         style={styles.root}
         contentContainerStyle={styles.content}
+        keyboardShouldPersistTaps="handled"
       >
         {error ? <ErrorBanner message={error} /> : null}
+        {syncDegraded ? (
+          <ErrorBanner message="Synchronisation temporairement indisponible. Réessai automatique en cours." />
+        ) : null}
+        {showRefreshAction || liveReconcile.kind !== "idle" ? (
+          <SecondaryButton
+            label={loading ? "Actualisation…" : "Actualiser"}
+            onPress={() => void load()}
+            disabled={loading || saving}
+            style={styles.btn}
+          />
+        ) : null}
         <Text style={styles.title}>{detail.sujet}</Text>
         <View style={styles.liveBadgeRow}>
           <Text style={styles.kindBadge}>
@@ -470,66 +936,245 @@ export default function SondageDetailScreen() {
         <Text style={styles.period}>
           {formatSurveyPeriod(detail.dateDebut, detail.dateFin)}
         </Text>
-        <Text style={styles.liveMessage}>
-          {live?.message ?? "En attente de la prochaine question"}
+        <Text style={styles.liveMessage} accessibilityLiveRegion="polite">
+          {statusMsg}
         </Text>
 
         {!q ? (
           <Card style={styles.qCard}>
-            <Text style={styles.waitingTitle}>En attente de la prochaine question</Text>
+            <Text style={styles.waitingTitle}>
+              En attente de la prochaine question
+            </Text>
             <Text style={styles.metaMuted}>
               L&apos;écran se met à jour automatiquement.
             </Text>
           </Card>
         ) : (
-          <Card style={styles.qCard}>
-            <Text style={styles.qMeta}>Question {q.ordre + 1}</Text>
-            <Text style={styles.qTitle}>{q.libelle}</Text>
-            {q.options.map((o) => (
-              <ChoiceRow
-                key={o.id}
-                kind="radio"
-                label={o.libelle}
-                selected={selectedId === o.id}
-                disabled={!ouverte || saving}
-                onPress={() => {
-                  liveSelectedRef.current[q.id] = o.id;
-                  setLiveTick((n) => n + 1);
-                }}
-              />
-            ))}
+          <Card style={styles.qCard} onLayout={onQuestionCardLayout}>
+            {progressLabel ? (
+              <Text style={styles.qMeta}>{progressLabel}</Text>
+            ) : null}
+            <Text
+              style={styles.qTitle}
+              accessibilityRole="header"
+            >
+              {q.libelle}
+            </Text>
+            {q.options.map((o) => {
+              const isSelected = selectedId === o.id;
+              const isConfirmed = confirmedEffective === o.id;
+              let statusHint: "confirmed" | "pending" | null = null;
+              if (ouverte && isConfirmed && isSelected && !dirty) {
+                statusHint = "confirmed";
+              } else if (ouverte && isSelected && dirty) {
+                statusHint = "pending";
+              } else if (ouverte && isConfirmed && dirty) {
+                statusHint = "confirmed";
+              }
+              return (
+                <ChoiceRow
+                  key={o.id}
+                  kind="radio"
+                  label={o.libelle}
+                  selected={isSelected}
+                  disabled={choicesDisabled}
+                  statusHint={statusHint}
+                  onPress={() => {
+                    if (choicesDisabled) return;
+                    liveSelectedRef.current[q.id] = o.id;
+                    setLiveTick((n) => n + 1);
+                  }}
+                />
+              );
+            })}
             {ouverte ? (
               <PrimaryButton
-                label={
-                  saving
-                    ? "Enregistrement…"
-                    : q.monOptionId
-                      ? "Modifier ma réponse"
-                      : "Enregistrer"
-                }
-                disabled={saving || !selectedId}
+                label={liveSubmitLabel(Boolean(confirmedEffective), saving)}
+                disabled={!submitEnabled}
                 onPress={async () => {
-                  if (!selectedId) return;
+                  if (savingRef.current) return;
+                  const d0 = detailRef.current;
+                  const live0 = d0?.live;
+                  const q0 = live0?.question;
+                  const questionIdAtStart = q.id;
+                  const optionCandidate =
+                    liveSelectedRef.current[questionIdAtStart] ?? selectedId;
+                  const pre = validateLiveSubmitBeforePost({
+                    surveyId: id,
+                    detailSurveyId: d0?.id,
+                    phase: live0?.phase,
+                    questionId: q0?.id,
+                    expectedQuestionId: questionIdAtStart,
+                    optionId: optionCandidate,
+                    optionIds: (q0?.options ?? []).map((o) => o.id),
+                    monOptionId: q0?.monOptionId ?? null,
+                    reconcile: liveReconcileRef.current,
+                    saving: savingRef.current,
+                  });
+                  if (!pre.ok) return;
+
+                  const opId = createLiveSubmitOpId();
+                  const ctx: LiveSubmitOpContext = {
+                    opId,
+                    surveyId: id,
+                    questionId: questionIdAtStart,
+                    optionId: pre.optionId,
+                    screenGeneration: liveUiEpochRef.current,
+                  };
+                  savingOpIdRef.current = opId;
+                  savingRef.current = true;
                   setSaving(true);
                   setError(null);
+                  setShowRefreshAction(false);
+
+                  const snapshotAftermath = (): ReturnType<
+                    typeof classifyLiveSubmitAftermath
+                  > =>
+                    classifyLiveSubmitAftermath({
+                      ctx,
+                      screenAlive: screenAliveRef.current,
+                      currentSurveyId: detailRef.current?.id,
+                      currentQuestionId:
+                        detailRef.current?.live?.question?.id ?? null,
+                      currentPhase: detailRef.current?.live?.phase ?? null,
+                      currentScreenGeneration: liveUiEpochRef.current,
+                    });
+
                   try {
                     await submitMySurveyAnswers(id, {
-                      items: [{ questionId: q.id, optionId: selectedId }],
+                      items: [
+                        {
+                          questionId: questionIdAtStart,
+                          optionId: pre.optionId,
+                        },
+                      ],
                       mode: "partial",
                     });
-                    Alert.alert(
-                      "Réponse enregistrée",
-                      "Vous pouvez encore modifier tant que la question est ouverte."
-                    );
-                    await load();
+
+                    let aftermath = snapshotAftermath();
+                    if (aftermath === "apply_full") {
+                      trySetLiveReconcile(
+                        {
+                          kind: "awaiting_reload",
+                          questionId: questionIdAtStart,
+                          optionId: pre.optionId,
+                          opId,
+                        },
+                        aftermath
+                      );
+                      try {
+                        await load({ throwOnError: true, clearBanner: false });
+                      } catch (reloadErr) {
+                        aftermath = snapshotAftermath();
+                        if (aftermath === "apply_full") {
+                          trySetLiveReconcile(
+                            {
+                              kind: "reload_failed",
+                              questionId: questionIdAtStart,
+                              optionId: pre.optionId,
+                              opId,
+                            },
+                            aftermath
+                          );
+                          setShowRefreshAction(true);
+                          setError(
+                            reloadErr instanceof ApiClientError
+                              ? sondageErrorMessage(
+                                  reloadErr,
+                                  "reload_after_submit"
+                                )
+                              : "Réponse enregistrée, mais l'écran n'a pas pu être actualisé. Utilisez Actualiser pour vérifier."
+                          );
+                        }
+                      }
+                    } else if (aftermath === "apply_same_question_closed") {
+                      const mon =
+                        detailRef.current?.live?.question?.monOptionId ?? null;
+                      const purged = purgeUnconfirmedLiveSelection(
+                        liveSelectedRef.current,
+                        questionIdAtStart,
+                        mon
+                      );
+                      liveSelectedRef.current = purged.next;
+                      trySetLiveReconcile({ kind: "idle" }, aftermath);
+                      setLiveTick((n) => n + 1);
+                    }
+                    // discard_ui : aucune mutation UI / reconcile
                   } catch (e) {
-                    setError(
+                    const outcome =
                       e instanceof ApiClientError
-                        ? sondageErrorMessage(e)
-                        : "Enregistrement impossible"
-                    );
+                        ? classifySurveySubmitOutcome(e)
+                        : "uncertain";
+                    const aftermath = snapshotAftermath();
+                    if (aftermath === "discard_ui") {
+                      // Ne pas polluer une autre question / quiz
+                    } else if (outcome === "business_rejected") {
+                      const mon =
+                        detailRef.current?.live?.question?.id ===
+                        questionIdAtStart
+                          ? detailRef.current?.live?.question?.monOptionId ??
+                            null
+                          : null;
+                      const purged = purgeUnconfirmedLiveSelection(
+                        liveSelectedRef.current,
+                        questionIdAtStart,
+                        mon
+                      );
+                      liveSelectedRef.current = purged.next;
+                      trySetLiveReconcile({ kind: "idle" }, aftermath);
+                      setLiveTick((n) => n + 1);
+                      if (aftermath === "apply_full") {
+                        void load({ clearBanner: false });
+                      }
+                      if (
+                        aftermath === "apply_full" ||
+                        aftermath === "apply_same_question_closed"
+                      ) {
+                        setError(
+                          e instanceof ApiClientError
+                            ? sondageErrorMessage(e, "submit")
+                            : "Enregistrement refusé."
+                        );
+                      }
+                    } else if (aftermath === "apply_full") {
+                      trySetLiveReconcile(
+                        {
+                          kind: "uncertain",
+                          questionId: questionIdAtStart,
+                          optionId: pre.optionId,
+                          opId,
+                        },
+                        aftermath
+                      );
+                      setShowRefreshAction(true);
+                      setError(
+                        e instanceof ApiClientError
+                          ? sondageErrorMessage(e, "submit")
+                          : "Résultat d'enregistrement incertain. Actualisez pour vérifier votre réponse avant de réessayer."
+                      );
+                    } else if (aftermath === "apply_same_question_closed") {
+                      const mon =
+                        detailRef.current?.live?.question?.monOptionId ?? null;
+                      const purged = purgeUnconfirmedLiveSelection(
+                        liveSelectedRef.current,
+                        questionIdAtStart,
+                        mon
+                      );
+                      liveSelectedRef.current = purged.next;
+                      trySetLiveReconcile({ kind: "idle" }, aftermath);
+                      setLiveTick((n) => n + 1);
+                    }
                   } finally {
-                    setSaving(false);
+                    if (
+                      shouldReleaseSavingLock({
+                        opId,
+                        activeSavingOpId: savingOpIdRef.current,
+                      })
+                    ) {
+                      savingOpIdRef.current = null;
+                      savingRef.current = false;
+                      setSaving(false);
+                    }
                   }
                 }}
               />
@@ -542,6 +1187,8 @@ export default function SondageDetailScreen() {
                   >
                     {q.estCorrecte ? "Bonne réponse" : "Réponse incorrecte"}
                   </Text>
+                ) : q.monOptionId == null ? (
+                  <Text style={styles.metaMuted}>Sans réponse</Text>
                 ) : null}
                 {q.bonneReponse ? (
                   <Text style={styles.corrigeBonne}>
@@ -560,69 +1207,77 @@ export default function SondageDetailScreen() {
             ) : null}
           </Card>
         )}
-        {detail.conclusion ? (
-          <Text style={styles.intro}>{detail.conclusion}</Text>
-        ) : null}
+        {/* Pas de detail.conclusion pendant la vue en_direct (4B). */}
       </ScrollView>
     );
   }
 
-  // Après clôture sans réponse : consultation questions/choix + message
-  if (vue === "non_repondu") {
+  // Après clôture : synthèse / absence — badges, participation, ancres, Actualiser.
+  if ((vue === "non_repondu" || vue === "synthese") && synthese) {
+    const kindLabel = surveyContentKindLabel(detail.kind, detail.kindLabel);
+    const participationMsg = closedParticipationMessage({
+      kind: detail.kind,
+      kindLabel: detail.kindLabel,
+      aRepondu: Boolean(synthese.aRepondu),
+      questions: synthese.questions,
+    });
+    const scrollToY = (y: number) => {
+      scrollRef.current?.scrollTo({ y: Math.max(0, y - 8), animated: true });
+    };
+
     return (
       <ScrollView
+        ref={scrollRef}
         style={styles.root}
         contentContainerStyle={styles.content}
       >
         {error ? <ErrorBanner message={error} /> : null}
+        {syncDegraded ? (
+          <ErrorBanner message="Synchronisation temporairement indisponible. Réessai automatique en cours." />
+        ) : null}
+        <SecondaryButton
+          label={loading ? "Actualisation…" : "Actualiser"}
+          onPress={() => void load()}
+          disabled={loading || saving}
+          style={styles.btn}
+        />
         <Text style={styles.title}>{detail.sujet}</Text>
-        <Text style={styles.kindBadge}>
-          {detail.kindLabel ?? detail.kind ?? "Sondage"}
-        </Text>
+        <View style={styles.liveBadgeRow}>
+          <Text style={styles.kindBadge}>{kindLabel}</Text>
+          {detail.modeEnDirect ? (
+            <Text style={styles.liveBadge}>En direct</Text>
+          ) : null}
+          <Text style={styles.closedBadge}>Terminé</Text>
+        </View>
         <Text style={styles.period}>
           {formatSurveyPeriod(detail.dateDebut, detail.dateFin)}
         </Text>
-        <Text style={styles.closed}>Ce sondage est maintenant clôturé.</Text>
+        <Text style={styles.closed}>
+          Ce {kindLabel} est maintenant clôturé.
+        </Text>
         <Card style={styles.qCard}>
-          <Text style={styles.nonRepondu}>
-            {synthese?.message ?? "Vous n’avez pas répondu"}
-          </Text>
+          <Text style={styles.nonRepondu}>{participationMsg}</Text>
         </Card>
-        {detail.introduction ? (
-          <Text style={styles.intro}>{detail.introduction}</Text>
-        ) : null}
-        <ReadOnlyQuestions questions={detail.questions} />
-        {detail.conclusion ? (
-          <Text style={styles.intro}>{detail.conclusion}</Text>
-        ) : null}
-        {collective ? <CollectiveResultsBlock data={collective} /> : null}
-      </ScrollView>
-    );
-  }
-
-  // Après clôture avec réponses → synthèse personnelle lecture seule
-  if (vue === "synthese" && synthese) {
-    return (
-      <ScrollView
-        style={styles.root}
-        contentContainerStyle={styles.content}
-      >
-        {error ? <ErrorBanner message={error} /> : null}
-        <Text style={styles.title}>{detail.sujet}</Text>
-        <Text style={styles.kindBadge}>
-          {detail.kindLabel ?? detail.kind ?? "Sondage"}
-        </Text>
-        <Text style={styles.period}>
-          {formatSurveyPeriod(detail.dateDebut, detail.dateFin)}
-        </Text>
-        <Text style={styles.closed}>Ce sondage est maintenant clôturé.</Text>
+        <ClosedQuickAccess
+          collectivePublished={Boolean(detail.resultatsCollectifsPublies)}
+          onPersonal={() => scrollToY(personalAnchorYRef.current)}
+          onCollective={() => {
+            if (!detail.resultatsCollectifsPublies) return;
+            scrollToY(collectiveAnchorYRef.current);
+          }}
+        />
         {detail.introduction ? (
           <Text style={styles.intro}>{detail.introduction}</Text>
         ) : null}
         {detail.conclusion ? (
           <Text style={styles.intro}>{detail.conclusion}</Text>
         ) : null}
-        <View style={styles.personalBlock}>
+        <View
+          style={styles.personalBlock}
+          onLayout={(e) => {
+            personalAnchorYRef.current = e.nativeEvent.layout.y;
+          }}
+        >
           <PersonalSyntheseHeader />
           {synthese.corrigePublie && synthese.score ? (
             <View style={styles.scoreBox}>
@@ -632,48 +1287,83 @@ export default function SondageDetailScreen() {
               </Text>
             </View>
           ) : null}
-          {synthese.questions.map((q) => (
-            <Card key={q.questionId} style={styles.personalCard}>
-              <Text style={styles.qTitle}>{q.libelle}</Text>
-              {q.reponses.length === 0 ? (
-                <Text style={styles.metaMuted}>Sans réponse</Text>
-              ) : (
-                q.reponses.map((r, idx) => (
-                  <Text
-                    key={`${q.questionId}-${idx}`}
-                    style={styles.syntheseAnswer}
-                  >
-                    {r}
-                  </Text>
-                ))
-              )}
-              {synthese.corrigePublie ? (
-                <View style={styles.corrigeBox}>
-                  {typeof q.estCorrecte === "boolean" ? (
-                    <Text
-                      style={
-                        q.estCorrecte
-                          ? styles.corrigeOk
-                          : styles.corrigeKo
-                      }
-                    >
-                      {q.estCorrecte ? "Bonne réponse" : "Réponse incorrecte"}
-                    </Text>
+          {synthese.questions.length === 0 ? (
+            <ReadOnlyQuestions questions={detail.questions} />
+          ) : (
+            synthese.questions.map((q) => {
+              const hasAnswer = q.reponses.length > 0;
+              const corrigePublie = Boolean(synthese.corrigePublie);
+              const verdict = corrigePublie
+                ? closedQuestionVerdictLabel({
+                    hasAnswer,
+                    estCorrecte: q.estCorrecte,
+                  })
+                : null;
+              return (
+                <Card key={q.questionId} style={styles.personalCard}>
+                  <Text style={styles.qTitle}>{q.libelle}</Text>
+                  {shouldShowStandaloneSansReponse({
+                    hasAnswer,
+                    corrigePublie,
+                  }) ? (
+                    <Text style={styles.metaMuted}>Sans réponse</Text>
+                  ) : hasAnswer ? (
+                    q.reponses.map((r, idx) => (
+                      <Text
+                        key={`${q.questionId}-${idx}`}
+                        style={styles.syntheseAnswer}
+                      >
+                        {r}
+                      </Text>
+                    ))
                   ) : null}
-                  {q.bonneReponse ? (
-                    <Text style={styles.corrigeBonne}>
-                      Corrigé : {q.bonneReponse}
-                    </Text>
+                  {corrigePublie ? (
+                    <View style={styles.corrigeBox}>
+                      {verdict ? (
+                        <Text
+                          style={
+                            verdict === "Bonne réponse"
+                              ? styles.corrigeOk
+                              : verdict === "Réponse incorrecte"
+                                ? styles.corrigeKo
+                                : styles.metaMuted
+                          }
+                        >
+                          {verdict}
+                        </Text>
+                      ) : null}
+                      {q.bonneReponse ? (
+                        <Text style={styles.corrigeBonne}>
+                          Corrigé : {q.bonneReponse}
+                        </Text>
+                      ) : null}
+                      {q.explication ? (
+                        <Text style={styles.corrigeExpl}>{q.explication}</Text>
+                      ) : null}
+                    </View>
                   ) : null}
-                  {q.explication ? (
-                    <Text style={styles.corrigeExpl}>{q.explication}</Text>
-                  ) : null}
-                </View>
-              ) : null}
-            </Card>
-          ))}
+                </Card>
+              );
+            })
+          )}
         </View>
-        {collective ? <CollectiveResultsBlock data={collective} /> : null}
+        <View
+          onLayout={(e) => {
+            collectiveAnchorYRef.current = e.nativeEvent.layout.y;
+          }}
+        >
+          {collective ? (
+            <CollectiveResultsBlock data={collective} />
+          ) : (
+            <Card style={styles.qCard} muted>
+              <Text style={styles.metaMuted}>
+                {detail.resultatsCollectifsPublies
+                  ? "Chargement des résultats collectifs…"
+                  : "Résultats collectifs : pas encore publiés."}
+              </Text>
+            </Card>
+          )}
+        </View>
       </ScrollView>
     );
   }
@@ -686,6 +1376,14 @@ export default function SondageDetailScreen() {
       keyboardShouldPersistTaps="handled"
     >
       {error ? <ErrorBanner message={error} /> : null}
+      {showRefreshAction ? (
+        <SecondaryButton
+          label={loading ? "Actualisation…" : "Actualiser"}
+          onPress={() => void load()}
+          disabled={loading || saving}
+          style={styles.btn}
+        />
+      ) : null}
       <Text style={styles.title}>{detail.sujet}</Text>
       <Text style={styles.kindBadge}>
         {detail.kindLabel ?? detail.kind ?? "Sondage"}
@@ -938,11 +1636,40 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: AmakiColors.border,
     backgroundColor: AmakiColors.surface,
-    minHeight: 44,
+    minHeight: 48,
   },
   choiceRowSelected: {
     borderColor: AmakiColors.primaryBorder,
     backgroundColor: AmakiColors.primarySoft,
+  },
+  choiceRowConfirmed: {
+    borderColor: AmakiColors.success,
+    borderStyle: "solid",
+  },
+  choiceRowPending: {
+    borderColor: AmakiColors.warning,
+    borderStyle: "dashed",
+  },
+  choiceTextCol: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
+  },
+  choiceHint: {
+    ...AmakiTypography.caption,
+    color: AmakiColors.success,
+    fontWeight: "700",
+  },
+  choiceHintPending: {
+    ...AmakiTypography.caption,
+    color: AmakiColors.warning,
+    fontWeight: "700",
+  },
+  controlConfirmed: {
+    borderColor: AmakiColors.success,
+  },
+  controlPending: {
+    borderColor: AmakiColors.warning,
   },
   radioOuter: {
     width: 22,
@@ -995,6 +1722,37 @@ const styles = StyleSheet.create({
   personalBlock: {
     marginTop: AmakiSpacing.sm,
     marginBottom: AmakiSpacing.md,
+  },
+  quickAccessRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: AmakiSpacing.sm,
+    marginBottom: AmakiSpacing.md,
+  },
+  quickAccessCol: {
+    flexGrow: 1,
+    minWidth: 140,
+    gap: 4,
+  },
+  quickAccessBtn: {
+    alignSelf: "stretch",
+    minHeight: 48,
+  },
+  quickAccessHint: {
+    ...AmakiTypography.caption,
+    color: AmakiColors.textMuted,
+  },
+  closedBadge: {
+    ...AmakiTypography.caption,
+    fontWeight: "700",
+    color: AmakiColors.textMuted,
+    backgroundColor: AmakiColors.surfaceMuted,
+    borderWidth: 1,
+    borderColor: AmakiColors.border,
+    paddingHorizontal: AmakiSpacing.sm,
+    paddingVertical: 2,
+    borderRadius: AmakiRadius.sm,
+    overflow: "hidden",
   },
   personalHeader: {
     backgroundColor: AmakiColors.primarySoft,

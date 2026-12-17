@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import {
@@ -10,13 +10,13 @@ import {
   Send,
   Ban,
   Users,
-  Eye,
   BarChart3,
   Plus,
   RefreshCw,
   Lock,
 } from "lucide-react";
 import { toast } from "react-toastify";
+import { createAdminSondageLoadCoordinator } from "@/lib/sondages-admin-load-gate";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -55,6 +55,18 @@ import {
 } from "@/actions/sondages";
 import { SondageSynthesePanel } from "@/components/sondages/SondageSynthesePanel";
 import { SondageLivePilotPanel } from "@/components/sondages/SondageLivePilotPanel";
+import { SondageParticipationPanel } from "@/components/sondages/SondageParticipationPanel";
+import {
+  sondageAdminTabsListClass,
+  sondageAdminTabsTriggerClass,
+} from "@/components/sondages/sondage-admin-ui";
+import {
+  formatAdminDateTimeFr,
+  hasDistinctLastModification,
+} from "@/lib/sondages-reponse-timestamps";
+import { resolveAdminSondageTab } from "@/lib/sondages-admin-tabs";
+import { sondageQuestionTypeLabel } from "@/lib/sondages-question-labels";
+import { createSyncActionGuard } from "@/lib/sondages-admin-sync-guard";
 
 const STATUS_COLORS: Record<string, string> = {
   Brouillon: "bg-slate-100 text-slate-800",
@@ -73,7 +85,7 @@ export default function AdminSondageDetailPage() {
 
   const [loading, setLoading] = useState(true);
   const [sondage, setSondage] = useState<
-    Awaited<ReturnType<typeof getSondageByIdAdmin>>["data"]
+    NonNullable<Awaited<ReturnType<typeof getSondageByIdAdmin>>["data"]> | null
   >(null);
   const [participation, setParticipation] = useState<
     Awaited<ReturnType<typeof getSondageParticipationAdmin>>["data"] | null
@@ -90,6 +102,25 @@ export default function AdminSondageDetailPage() {
   const [publishAudienceLoading, setPublishAudienceLoading] = useState(false);
   const [publishing, setPublishing] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [activeTab, setActiveTab] = useState("participation");
+  const previousSondageIdRef = useRef<string | null>(null);
+  const loadCoordinatorRef = useRef(createAdminSondageLoadCoordinator());
+  const actionGuardRef = useRef(createSyncActionGuard());
+  /** Élément ayant ouvert la réponse d'un adhérent (restauration du focus). */
+  const reponseTriggerRef = useRef<HTMLElement | null>(null);
+  const [participationUpdatedAt, setParticipationUpdatedAt] = useState<
+    string | null
+  >(null);
+  const [closeQuizDialogOpen, setCloseQuizDialogOpen] = useState(false);
+  const [closingQuiz, setClosingQuiz] = useState(false);
+  const [corrigeConfirm, setCorrigeConfirm] = useState<{
+    open: boolean;
+    visibles: boolean;
+  }>({ open: false, visibles: false });
+  const [resultatsConfirm, setResultatsConfirm] = useState<{
+    open: boolean;
+    visibles: boolean;
+  }>({ open: false, visibles: false });
 
   /**
    * Charge le détail et la participation.
@@ -99,16 +130,19 @@ export default function AdminSondageDetailPage() {
   const loadAll = useCallback(
     async (opts?: { quiet?: boolean }) => {
       const quiet = Boolean(opts?.quiet);
+      const coordinator = loadCoordinatorRef.current;
+      const generation = coordinator.begin({ quiet });
       if (quiet) {
         setRefreshing(true);
       } else {
         setLoading(true);
       }
       try {
-        const [detailRes, partRes] = await Promise.all([
-          getSondageByIdAdmin(id),
-          getSondageParticipationAdmin(id),
-        ]);
+        const detailRes = await getSondageByIdAdmin(id);
+
+        if (!coordinator.shouldApply(generation)) {
+          return;
+        }
 
         if (!detailRes.success || !detailRes.data) {
           toast.error(detailRes.error || "Sondage introuvable");
@@ -118,14 +152,42 @@ export default function AdminSondageDetailPage() {
           return;
         }
 
-        setSondage(detailRes.data);
+        const detail = detailRes.data;
+        const openLiveQuestion = detail.modeEnDirect
+          ? detail.questions.find((q) => q.liveEtat === "Ouverte")
+          : undefined;
+        const liveQuestionId: string | null = openLiveQuestion?.id ?? null;
+
+        const partRes = await getSondageParticipationAdmin(id, {
+          liveQuestionId,
+        });
+
+        if (!coordinator.shouldApply(generation)) {
+          return;
+        }
+
+        setSondage(detail);
+        setActiveTab((prev) =>
+          resolveAdminSondageTab({
+            previous: prev,
+            statusEffectif: detail.statusEffectif ?? detail.status,
+            sondageId: detail.id,
+            previousSondageId: previousSondageIdRef.current,
+          })
+        );
+        previousSondageIdRef.current = detail.id;
         if (partRes.success && partRes.data) {
           setParticipation(partRes.data);
+          setParticipationUpdatedAt(new Date().toISOString());
+        } else if (!partRes.success) {
+          toast.error(partRes.error || "Participation indisponible");
         }
       } finally {
         if (quiet) {
-          setRefreshing(false);
-        } else {
+          if (coordinator.endQuiet(true)) {
+            setRefreshing(false);
+          }
+        } else if (coordinator.endVisible(false)) {
           setLoading(false);
         }
       }
@@ -134,6 +196,8 @@ export default function AdminSondageDetailPage() {
   );
 
   useEffect(() => {
+    previousSondageIdRef.current = null;
+    loadCoordinatorRef.current.bumpOnIdChange();
     void loadAll();
   }, [loadAll]);
 
@@ -171,31 +235,46 @@ export default function AdminSondageDetailPage() {
   };
 
   const handlePublishConfirm = async () => {
+    if (!actionGuardRef.current.tryBegin()) return;
     setPublishing(true);
     try {
       const res = await publishSondage(id);
       if (res.success) {
-        toast.success(res.message || "Publié");
+        toast.success(
+          "message" in res && res.message ? res.message : "Publié"
+        );
         setPublishDialogOpen(false);
-        loadAll();
+        void loadAll({ quiet: true });
       } else {
         toast.error(res.error || "Erreur");
       }
+    } catch {
+      toast.error("Résultat incertain. Actualisez avant de réessayer.");
     } finally {
       setPublishing(false);
+      actionGuardRef.current.end();
     }
   };
 
-  const handleClose = async () => {
-    const label =
-      sondage?.kind === "Quiz" ? "Clôturer le quiz ?" : "Clôturer ce sondage ?";
-    if (!confirm(label)) return;
-    const res = await closeSondage(id);
-    if (res.success) {
-      toast.success(res.message || "Clôturé");
-      loadAll();
-    } else {
-      toast.error(res.error || "Erreur");
+  const handleCloseConfirm = async () => {
+    if (!actionGuardRef.current.tryBegin()) return;
+    setClosingQuiz(true);
+    try {
+      const res = await closeSondage(id);
+      if (res.success) {
+        toast.success(
+          "message" in res && res.message ? res.message : "Clôturé"
+        );
+        setCloseQuizDialogOpen(false);
+        await loadAll({ quiet: true });
+      } else {
+        toast.error(res.error || "Erreur");
+      }
+    } catch {
+      toast.error("Résultat incertain. Actualisez avant de réessayer.");
+    } finally {
+      setClosingQuiz(false);
+      actionGuardRef.current.end();
     }
   };
 
@@ -203,12 +282,8 @@ export default function AdminSondageDetailPage() {
    * Action isolée : uniquement resultatsVisiblesAdherents (ADMIN).
    * Ne passe jamais par updateSondageDates.
    */
-  const handleToggleResultatsAdherents = async (
-    e: React.MouseEvent,
-    visibles: boolean
-  ) => {
-    e.preventDefault();
-    e.stopPropagation();
+  const handleToggleResultatsAdherents = async (visibles: boolean) => {
+    if (!actionGuardRef.current.tryBegin()) return;
     setTogglingResultats(true);
     try {
       const res = await setSondageResultatsVisiblesAdherents({ id, visibles });
@@ -219,7 +294,8 @@ export default function AdminSondageDetailPage() {
               ? "Résultats collectifs autorisés à la consultation"
               : "Résultats collectifs retirés de la consultation")
         );
-        await loadAll();
+        setResultatsConfirm({ open: false, visibles: false });
+        await loadAll({ quiet: true });
       } else {
         toast.error(res.error || "Impossible d’enregistrer l’autorisation");
       }
@@ -227,18 +303,15 @@ export default function AdminSondageDetailPage() {
       toast.error("Impossible d’enregistrer l’autorisation des résultats");
     } finally {
       setTogglingResultats(false);
+      actionGuardRef.current.end();
     }
   };
 
   /**
    * Publication du corrigé quiz — indépendante des résultats collectifs.
    */
-  const handleToggleCorrigeAdherents = async (
-    e: React.MouseEvent,
-    visibles: boolean
-  ) => {
-    e.preventDefault();
-    e.stopPropagation();
+  const handleToggleCorrigeAdherents = async (visibles: boolean) => {
+    if (!actionGuardRef.current.tryBegin()) return;
     setTogglingCorrige(true);
     try {
       const res = await setSondageCorrigeVisiblesAdherents({ id, visibles });
@@ -247,7 +320,8 @@ export default function AdminSondageDetailPage() {
           res.message ||
             (visibles ? "Corrigé publié" : "Corrigé retiré")
         );
-        await loadAll();
+        setCorrigeConfirm({ open: false, visibles: false });
+        await loadAll({ quiet: true });
       } else {
         toast.error(res.error || "Impossible d’enregistrer le corrigé");
       }
@@ -255,10 +329,43 @@ export default function AdminSondageDetailPage() {
       toast.error("Impossible d’enregistrer la publication du corrigé");
     } finally {
       setTogglingCorrige(false);
+      actionGuardRef.current.end();
     }
   };
 
-  const viewReponse = async (adherentId: string) => {
+  /**
+   * Restaure le focus après fermeture du dialogue de réponse :
+   * déclencheur d'origine s'il est encore dans le document, sinon champ de
+   * recherche de participation, sinon onglet actif.
+   */
+  const restoreReponseFocus = useCallback(() => {
+    const trigger = reponseTriggerRef.current;
+    reponseTriggerRef.current = null;
+    const fallback =
+      document.getElementById("participation-search") ??
+      document.querySelector<HTMLElement>('[role="tab"][data-state="active"]');
+    const target =
+      trigger && trigger.isConnected && !trigger.hasAttribute("disabled")
+        ? trigger
+        : fallback;
+    target?.focus({ preventScroll: true });
+  }, []);
+
+  /**
+   * Ouvre la réponse d'un adhérent.
+   *
+   * @param adherentId - Identifiant de l'adhérent
+   * @param triggerEl - Bouton déclencheur (sinon l'élément actif courant)
+   */
+  const viewReponse = async (
+    adherentId: string,
+    triggerEl?: HTMLElement | null
+  ) => {
+    reponseTriggerRef.current =
+      triggerEl ??
+      (document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null);
     setLoadingReponse(true);
     setReponseDialogOpen(true);
     setReponseDetail(null);
@@ -289,18 +396,11 @@ export default function AdminSondageDetailPage() {
   const isBrouillon = statusEffectif === "Brouillon";
   const isOuvertEffectif = statusEffectif === "Ouvert";
   const isTermineEffectif = statusEffectif === "Cloture";
-  const tauxParticipation =
-    participation && participation.totalActifs > 0
-      ? Math.round(
-          (participation.totalReponses / participation.totalActifs) * 100
-        )
-      : 0;
-
   const isQuizEnDirect =
     sondage.kind === "Quiz" && Boolean(sondage.modeEnDirect);
-  const defaultTab = isBrouillon
-    ? "edition"
-    : "participation";
+  const liveQuestionOpen = Boolean(
+    sondage.questions.some((q) => q.liveEtat === "Ouverte")
+  );
 
   return (
     <div className="w-full min-w-0 overflow-x-hidden bg-gradient-to-br from-blue-50 via-white to-blue-50 rounded-lg">
@@ -308,7 +408,7 @@ export default function AdminSondageDetailPage() {
         Conteneur commun centré dans l’espace à droite de la sidebar :
         bandeau, pilote, dates, questions et onglets partagent les mêmes bords.
       */}
-      <div className="mx-auto w-full max-w-7xl space-y-4">
+      <div className="mx-auto w-full max-w-[min(100%,96rem)] space-y-4 px-2 sm:px-4">
         <div className="flex flex-wrap items-center gap-2 justify-between">
           <Link href="/admin/sondages">
             <Button type="button" variant="outline" size="sm">
@@ -335,7 +435,7 @@ export default function AdminSondageDetailPage() {
                 type="button"
                 size="sm"
                 className="bg-red-600 text-white hover:bg-red-700 font-semibold"
-                onClick={handleClose}
+                onClick={() => setCloseQuizDialogOpen(true)}
               >
                 <Ban className="h-4 w-4 mr-1" />
                 {sondage.kind === "Quiz" ? "Clôturer le quiz" : "Clôturer le sondage"}
@@ -392,9 +492,11 @@ export default function AdminSondageDetailPage() {
                     liveEtat: q.liveEtat,
                   }))}
                   onChanged={() => void loadAll({ quiet: true })}
+                  onRefresh={() => loadAll({ quiet: true })}
+                  refreshing={refreshing}
                   onCloturerQuiz={
                     isOuvertEffectif && isQuizEnDirect
-                      ? handleClose
+                      ? () => setCloseQuizDialogOpen(true)
                       : undefined
                   }
                 />
@@ -479,7 +581,7 @@ export default function AdminSondageDetailPage() {
                                 variant="outline"
                                 className="text-[10px] px-1.5 py-0"
                               >
-                                {q.type}
+                                {sondageQuestionTypeLabel(q.type)}
                               </Badge>
                               <span className="text-[10px] uppercase tracking-wide text-slate-400">
                                 Lecture seule
@@ -492,11 +594,30 @@ export default function AdminSondageDetailPage() {
                   )}
                 </section>
 
+                <div
+                  className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-950"
+                  role="note"
+                >
+                  <p className="font-semibold flex items-center gap-2">
+                    <Lock className="h-4 w-4 shrink-0" aria-hidden />
+                    {sondage.kind === "Quiz"
+                      ? "Quiz publié — Questions verrouillées"
+                      : "Sondage publié — Questions verrouillées"}
+                  </p>
+                  <p className="mt-1">
+                    Les questions déjà enregistrées ne peuvent plus être
+                    modifiées ni supprimées. Vous pouvez toutefois ajouter de
+                    nouvelles questions à la fin du{" "}
+                    {sondage.kind === "Quiz" ? "quiz" : "sondage"} ; elles
+                    s’afficheront après les questions existantes.
+                  </p>
+                </div>
+
                 <SondageCollapsibleSection
                   className="w-full min-w-0"
                   title="Ajouter des questions"
                   icon={<Plus className="h-4 w-4 shrink-0" aria-hidden />}
-                  defaultOpen
+                  defaultOpen={false}
                 >
                   <SondageForm
                     sondageId={id}
@@ -511,20 +632,60 @@ export default function AdminSondageDetailPage() {
               </div>
             ) : null}
 
-            <Tabs defaultValue={defaultTab} className="w-full min-w-0 px-4 sm:px-6">
-              <TabsList className="mb-4 flex flex-wrap h-auto gap-1 w-full justify-start">
+            {isTermineEffectif ? (
+              <div className="w-full min-w-0 px-4 sm:px-6">
+                <div
+                  className="rounded-lg border border-slate-300 bg-slate-50 px-4 py-3 text-sm text-slate-800"
+                  role="note"
+                >
+                  <p className="font-semibold flex items-center gap-2">
+                    <Lock className="h-4 w-4 shrink-0" aria-hidden />
+                    {sondage.kind === "Quiz"
+                      ? "Quiz terminé — Questions verrouillées"
+                      : "Sondage terminé — Questions verrouillées"}
+                  </p>
+                  <p className="mt-1">
+                    Après la clôture, il n’est plus possible d’ajouter ni de
+                    modifier des questions.
+                  </p>
+                </div>
+              </div>
+            ) : null}
+
+            <Tabs
+              value={activeTab}
+              onValueChange={setActiveTab}
+              className="w-full min-w-0 px-4 sm:px-6"
+            >
+              <TabsList className={sondageAdminTabsListClass}>
                 {isBrouillon && (
-                  <TabsTrigger value="edition">Édition</TabsTrigger>
+                  <TabsTrigger
+                    value="edition"
+                    className={sondageAdminTabsTriggerClass}
+                  >
+                    Édition
+                  </TabsTrigger>
                 )}
-                <TabsTrigger value="participation">
-                  <Users className="h-4 w-4 mr-1" />
+                <TabsTrigger
+                  value="participation"
+                  className={sondageAdminTabsTriggerClass}
+                >
+                  <Users className="h-4 w-4 mr-1" aria-hidden />
                   Participation
                 </TabsTrigger>
-                <TabsTrigger value="synthese">
-                  <BarChart3 className="h-4 w-4 mr-1" />
+                <TabsTrigger
+                  value="synthese"
+                  className={sondageAdminTabsTriggerClass}
+                >
+                  <BarChart3 className="h-4 w-4 mr-1" aria-hidden />
                   Synthèse
                 </TabsTrigger>
-                <TabsTrigger value="apercu">Aperçu</TabsTrigger>
+                <TabsTrigger
+                  value="apercu"
+                  className={sondageAdminTabsTriggerClass}
+                >
+                  Aperçu
+                </TabsTrigger>
               </TabsList>
 
               {isBrouillon && (
@@ -539,87 +700,25 @@ export default function AdminSondageDetailPage() {
                     <SondageForm
                       sondageId={id}
                       initialData={mapSondageDetailToFormValues(sondage)}
-                      onSuccess={() => loadAll()}
+                      onSuccess={() => void loadAll({ quiet: true })}
                     />
                   </div>
                 </TabsContent>
               )}
 
               <TabsContent value="participation" className="space-y-4 min-w-0">
-                {participation && (
-                  <>
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                      <StatBox
-                        label="Adhérents actifs"
-                        value={participation.totalActifs}
-                      />
-                      <StatBox
-                        label="Réponses"
-                        value={participation.totalReponses}
-                      />
-                      <StatBox label="Taux" value={`${tauxParticipation} %`} />
-                      <StatBox
-                        label="Questions"
-                        value={sondage.questionCount}
-                      />
-                    </div>
-                    <div className="rounded-md border overflow-x-auto max-w-full">
-                      <table className="w-full text-sm min-w-[640px]">
-                        <thead className="bg-slate-100 dark:bg-slate-800">
-                          <tr>
-                            <th className="text-left p-2 font-bold min-w-[140px]">
-                              Adhérent
-                            </th>
-                            <th className="text-left p-2 font-bold hidden sm:table-cell">
-                              Email
-                            </th>
-                            <th className="text-center p-2 font-bold">Statut</th>
-                            <th className="text-center p-2 font-bold">
-                              Actions
-                            </th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {participation.participants.map((p) => (
-                            <tr
-                              key={p.adherentId}
-                              className="border-t border-slate-200"
-                            >
-                              <td className="p-2">{p.nomComplet}</td>
-                              <td className="p-2 hidden sm:table-cell text-muted-foreground truncate max-w-[200px]">
-                                {p.email || "—"}
-                              </td>
-                              <td className="p-2 text-center">
-                                <Badge
-                                  className={
-                                    p.aRepondu
-                                      ? "bg-green-100 text-green-800"
-                                      : "bg-amber-100 text-amber-800"
-                                  }
-                                >
-                                  {p.aRepondu ? "Répondu" : "En attente"}
-                                </Badge>
-                              </td>
-                              <td className="p-2 text-center">
-                                {p.aRepondu && (
-                                  <Button
-                                    type="button"
-                                    variant="outline"
-                                    size="sm"
-                                    className="h-7 border-blue-300"
-                                    onClick={() => viewReponse(p.adherentId)}
-                                  >
-                                    <Eye className="h-3.5 w-3.5" />
-                                  </Button>
-                                )}
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  </>
-                )}
+                {participation ? (
+                  <SondageParticipationPanel
+                    participation={participation}
+                    questionCount={sondage.questionCount}
+                    isQuizEnDirect={isQuizEnDirect}
+                    liveQuestionOpen={liveQuestionOpen}
+                    onViewReponse={viewReponse}
+                    onRefresh={() => loadAll({ quiet: true })}
+                    refreshing={refreshing}
+                    updatedAtIso={participationUpdatedAt}
+                  />
+                ) : null}
               </TabsContent>
 
               <TabsContent value="synthese" className="space-y-4 min-w-0">
@@ -648,19 +747,21 @@ export default function AdminSondageDetailPage() {
                             ? "border-red-300 hover:bg-red-50"
                             : "border-blue-300 hover:bg-blue-50"
                         }
-                        onClick={(e) =>
-                          void handleToggleResultatsAdherents(
-                            e,
-                            !sondage.resultatsVisiblesAdherents
-                          )
-                        }
+                        onClick={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setResultatsConfirm({
+                            open: true,
+                            visibles: !sondage.resultatsVisiblesAdherents,
+                          });
+                        }}
                       >
                         {togglingResultats ? (
                           <Loader2 className="h-4 w-4 mr-1 animate-spin" />
                         ) : null}
                         {sondage.resultatsVisiblesAdherents
-                          ? "Retirer la consultation"
-                          : "Autoriser la consultation"}
+                          ? "Retirer les résultats collectifs"
+                          : "Publier les résultats collectifs"}
                       </Button>
                     </div>
                     {sondage.kind === "Quiz" ? (
@@ -688,12 +789,14 @@ export default function AdminSondageDetailPage() {
                               ? "border-red-300 hover:bg-red-50"
                               : "border-teal-300 hover:bg-teal-50"
                           }
-                          onClick={(e) =>
-                            void handleToggleCorrigeAdherents(
-                              e,
-                              !sondage.corrigeVisiblesAdherents
-                            )
-                          }
+                          onClick={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setCorrigeConfirm({
+                              open: true,
+                              visibles: !sondage.corrigeVisiblesAdherents,
+                            });
+                          }}
                         >
                           {togglingCorrige ? (
                             <Loader2 className="h-4 w-4 mr-1 animate-spin" />
@@ -728,7 +831,7 @@ export default function AdminSondageDetailPage() {
                       <CardTitle className="text-sm font-medium">
                         {i + 1}. {q.libelle}
                         <Badge variant="outline" className="ml-2 text-xs">
-                          {q.type}
+                          {sondageQuestionTypeLabel(q.type)}
                         </Badge>
                       </CardTitle>
                     </CardHeader>
@@ -756,7 +859,14 @@ export default function AdminSondageDetailPage() {
       </div>
 
       <Dialog open={reponseDialogOpen} onOpenChange={setReponseDialogOpen}>
-        <DialogContent className="max-w-lg max-h-[80vh] overflow-y-auto">
+        <DialogContent
+          className="max-w-lg max-h-[80vh] overflow-y-auto"
+          onCloseAutoFocus={(event) => {
+            // Le dialogue n'a pas de déclencheur Radix : on restaure le focus nous-mêmes.
+            event.preventDefault();
+            restoreReponseFocus();
+          }}
+        >
           <DialogHeader>
             <DialogTitle>Réponse adhérent</DialogTitle>
           </DialogHeader>
@@ -769,10 +879,19 @@ export default function AdminSondageDetailPage() {
               <p>
                 <strong>{reponseDetail.adherent.nomComplet}</strong>
               </p>
-              <p className="text-xs text-muted-foreground">
-                Soumise le{" "}
-                {new Date(reponseDetail.soumiseLe).toLocaleString("fr-FR")}
+              <p className="text-sm text-slate-700">
+                Première réponse :{" "}
+                {formatAdminDateTimeFr(reponseDetail.soumiseLe)}
               </p>
+              {hasDistinctLastModification(
+                reponseDetail.soumiseLe,
+                reponseDetail.modifieLe
+              ) ? (
+                <p className="text-sm text-slate-700">
+                  Dernière modification :{" "}
+                  {formatAdminDateTimeFr(reponseDetail.modifieLe)}
+                </p>
+              ) : null}
               {reponseDetail.items.map((item, idx) => (
                 <div key={idx} className="border-t pt-2">
                   <p className="font-medium">{item.questionLibelle}</p>
@@ -843,17 +962,131 @@ export default function AdminSondageDetailPage() {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
-    </div>
-  );
-}
 
-function StatBox({ label, value }: { label: string; value: string | number }) {
-  return (
-    <div className="rounded-lg border border-blue-200 bg-blue-50/50 p-3 text-center">
-      <p className="text-xs text-muted-foreground uppercase tracking-wide">
-        {label}
-      </p>
-      <p className="text-xl font-bold text-blue-800">{value}</p>
+      <AlertDialog
+        open={closeQuizDialogOpen}
+        onOpenChange={setCloseQuizDialogOpen}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {sondage.kind === "Quiz"
+                ? "Clôturer le Quiz ?"
+                : "Clôturer le sondage ?"}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              Les adhérents ne pourront plus enregistrer ni modifier leurs
+              réponses.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={closingQuiz}>Retour</AlertDialogCancel>
+            <AlertDialogAction
+              className="bg-red-600 hover:bg-red-700"
+              disabled={closingQuiz}
+              onClick={(e) => {
+                e.preventDefault();
+                void handleCloseConfirm();
+              }}
+            >
+              {closingQuiz ? (
+                <>
+                  <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                  Clôture…
+                </>
+              ) : sondage.kind === "Quiz" ? (
+                "Clôturer le Quiz"
+              ) : (
+                "Clôturer le sondage"
+              )}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog
+        open={corrigeConfirm.open}
+        onOpenChange={(open) =>
+          setCorrigeConfirm((s) => ({ ...s, open }))
+        }
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {corrigeConfirm.visibles
+                ? "Publier le corrigé ?"
+                : "Retirer le corrigé global ?"}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {corrigeConfirm.visibles
+                ? "Les adhérents autorisés pourront consulter leur score et le corrigé du Quiz."
+                : "Les adhérents ne pourront plus consulter le corrigé global ni le score associé après synchronisation. Les résultats collectifs restent régis séparément."}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={togglingCorrige}>
+              Retour
+            </AlertDialogCancel>
+            <AlertDialogAction
+              disabled={togglingCorrige}
+              onClick={(e) => {
+                e.preventDefault();
+                void handleToggleCorrigeAdherents(corrigeConfirm.visibles);
+              }}
+            >
+              {togglingCorrige ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : corrigeConfirm.visibles ? (
+                "Publier le corrigé"
+              ) : (
+                "Retirer le corrigé"
+              )}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog
+        open={resultatsConfirm.open}
+        onOpenChange={(open) =>
+          setResultatsConfirm((s) => ({ ...s, open }))
+        }
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {resultatsConfirm.visibles
+                ? "Publier les résultats collectifs ?"
+                : "Retirer les résultats collectifs ?"}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {resultatsConfirm.visibles
+                ? "Les adhérents autorisés pourront consulter les agrégats collectifs. Le corrigé personnel reste régi séparément."
+                : "Les adhérents ne pourront plus consulter les résultats collectifs après synchronisation."}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={togglingResultats}>
+              Retour
+            </AlertDialogCancel>
+            <AlertDialogAction
+              disabled={togglingResultats}
+              onClick={(e) => {
+                e.preventDefault();
+                void handleToggleResultatsAdherents(resultatsConfirm.visibles);
+              }}
+            >
+              {togglingResultats ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : resultatsConfirm.visibles ? (
+                "Publier les résultats"
+              ) : (
+                "Retirer les résultats"
+              )}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }

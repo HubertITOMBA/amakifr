@@ -17,10 +17,15 @@ vi.stubEnv("EXPO_PUBLIC_API_URL", "http://example.test:9052");
 
 import {
   __resetRefreshFlightForTests,
+  __sessionEpochForTests,
+  apiRequest,
   authenticatedBinaryFetch,
   authenticatedFetch,
+  authenticatedRequest,
   fetchApiResponse,
   isFormDataBody,
+  isRefreshInFlight,
+  loginRequest,
   logoutRequest,
   refreshSession,
 } from "@/auth/session";
@@ -40,6 +45,26 @@ function jsonResponse(status: number, body: unknown) {
     status,
     headers: { "Content-Type": "application/json" },
   });
+}
+
+function sessionPayload(
+  accessToken: string,
+  refreshToken: string,
+  userId = "u1"
+) {
+  return {
+    accessToken,
+    refreshToken,
+    accessTokenExpiresAt: "2030-01-01T00:00:00.000Z",
+    refreshTokenExpiresAt: "2030-02-01T00:00:00.000Z",
+    user: {
+      id: userId,
+      name: "Ada",
+      email: `${userId}@b.com`,
+      role: "MEMBRE",
+      status: "Actif",
+    },
+  };
 }
 
 describe("shouldClearTokensAfterRefreshError", () => {
@@ -206,6 +231,296 @@ describe("refresh single-flight + erreurs", () => {
     expect(await getRefreshToken()).toBeNull();
   });
 
+  it("logout pendant refresh → ne réécrit pas les jetons", async () => {
+    let resolveRefresh!: (value: Response) => void;
+    const refreshGate = new Promise<Response>((r) => {
+      resolveRefresh = r;
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/api/v1/auth/refresh")) {
+          return refreshGate;
+        }
+        if (url.includes("/api/v1/auth/logout")) {
+          return jsonResponse(200, { success: true, data: { revoked: true } });
+        }
+        return new Response("{}", { status: 404 });
+      })
+    );
+
+    const pending = refreshSession();
+    await new Promise((r) => setTimeout(r, 10));
+    await logoutRequest();
+    expect(await getRefreshToken()).toBeNull();
+
+    resolveRefresh(
+      jsonResponse(200, {
+        success: true,
+        data: sessionPayload("late-access", "late-refresh"),
+      })
+    );
+
+    await expect(pending).rejects.toMatchObject({
+      code: "UNAUTHENTICATED",
+    });
+    expect(await getRefreshToken()).toBeNull();
+    expect(await getAccessToken()).toBeNull();
+  });
+
+  it("logout puis login B pendant refresh A → tokens B préservés (succès A obsolète)", async () => {
+    let resolveRefreshA!: (value: Response) => void;
+    const refreshGateA = new Promise<Response>((r) => {
+      resolveRefreshA = r;
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/api/v1/auth/refresh")) {
+          return refreshGateA;
+        }
+        if (url.includes("/api/v1/auth/logout")) {
+          return jsonResponse(200, { success: true, data: { revoked: true } });
+        }
+        if (url.includes("/api/v1/auth/login")) {
+          return jsonResponse(200, {
+            success: true,
+            data: sessionPayload("b-access", "b-refresh", "uB"),
+          });
+        }
+        return new Response("{}", { status: 404 });
+      })
+    );
+
+    const pendingA = refreshSession();
+    await new Promise((r) => setTimeout(r, 10));
+    await logoutRequest();
+    await loginRequest("b@b.com", "secret");
+    expect(await getAccessToken()).toBe("b-access");
+    expect(await getRefreshToken()).toBe("b-refresh");
+    const epochAfterB = __sessionEpochForTests();
+
+    resolveRefreshA(
+      jsonResponse(200, {
+        success: true,
+        data: sessionPayload("a-late-access", "a-late-refresh", "uA"),
+      })
+    );
+    await expect(pendingA).rejects.toMatchObject({ code: "UNAUTHENTICATED" });
+
+    expect(await getAccessToken()).toBe("b-access");
+    expect(await getRefreshToken()).toBe("b-refresh");
+    expect(__sessionEpochForTests()).toBe(epochAfterB);
+    expect(isRefreshInFlight()).toBe(false);
+  });
+
+  it("refresh A rejeté 401 après login B → tokens B préservés", async () => {
+    let resolveRefreshA!: (value: Response) => void;
+    const refreshGateA = new Promise<Response>((r) => {
+      resolveRefreshA = r;
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/api/v1/auth/refresh")) {
+          return refreshGateA;
+        }
+        if (url.includes("/api/v1/auth/logout")) {
+          return jsonResponse(200, { success: true, data: { revoked: true } });
+        }
+        if (url.includes("/api/v1/auth/login")) {
+          return jsonResponse(200, {
+            success: true,
+            data: sessionPayload("b-access", "b-refresh", "uB"),
+          });
+        }
+        return new Response("{}", { status: 404 });
+      })
+    );
+
+    const pendingA = refreshSession();
+    await new Promise((r) => setTimeout(r, 10));
+    await logoutRequest();
+    await loginRequest("b@b.com", "secret");
+
+    resolveRefreshA(
+      jsonResponse(401, {
+        success: false,
+        error: { code: "UNAUTHENTICATED", message: "revoked" },
+      })
+    );
+    await expect(pendingA).rejects.toMatchObject({ status: 401 });
+    expect(await getAccessToken()).toBe("b-access");
+    expect(await getRefreshToken()).toBe("b-refresh");
+  });
+
+  it("refresh A erreur réseau après login B → tokens B préservés", async () => {
+    let rejectRefreshA!: (reason?: unknown) => void;
+    const refreshGateA = new Promise<Response>((_, reject) => {
+      rejectRefreshA = reject;
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/api/v1/auth/refresh")) {
+          return refreshGateA;
+        }
+        if (url.includes("/api/v1/auth/logout")) {
+          return jsonResponse(200, { success: true, data: { revoked: true } });
+        }
+        if (url.includes("/api/v1/auth/login")) {
+          return jsonResponse(200, {
+            success: true,
+            data: sessionPayload("b-access", "b-refresh", "uB"),
+          });
+        }
+        return new Response("{}", { status: 404 });
+      })
+    );
+
+    const pendingA = refreshSession();
+    await new Promise((r) => setTimeout(r, 10));
+    await logoutRequest();
+    await loginRequest("b@b.com", "secret");
+
+    rejectRefreshA(new Error("network down"));
+    await expect(pendingA).rejects.toMatchObject({ code: "NETWORK_ERROR" });
+    expect(await getAccessToken()).toBe("b-access");
+    expect(await getRefreshToken()).toBe("b-refresh");
+  });
+
+  it("ancien refresh A terminé pendant refresh B → single-flight B intact, tokens B OK", async () => {
+    let resolveRefreshA!: (value: Response) => void;
+    let resolveRefreshB!: (value: Response) => void;
+    let refreshHits = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/api/v1/auth/refresh")) {
+          refreshHits += 1;
+          if (refreshHits === 1) {
+            return new Promise<Response>((r) => {
+              resolveRefreshA = r;
+            });
+          }
+          return new Promise<Response>((r) => {
+            resolveRefreshB = r;
+          });
+        }
+        if (url.includes("/api/v1/auth/logout")) {
+          return jsonResponse(200, { success: true, data: { revoked: true } });
+        }
+        if (url.includes("/api/v1/auth/login")) {
+          return jsonResponse(200, {
+            success: true,
+            data: sessionPayload("b-access", "b-refresh", "uB"),
+          });
+        }
+        return new Response("{}", { status: 404 });
+      })
+    );
+
+    const pendingA = refreshSession();
+    await new Promise((r) => setTimeout(r, 10));
+    await logoutRequest();
+    await loginRequest("b@b.com", "secret");
+
+    const pendingB = refreshSession();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(isRefreshInFlight()).toBe(true);
+
+    resolveRefreshA!(
+      jsonResponse(200, {
+        success: true,
+        data: sessionPayload("a-late", "a-late-r", "uA"),
+      })
+    );
+    await expect(pendingA).rejects.toMatchObject({ code: "UNAUTHENTICATED" });
+    expect(isRefreshInFlight()).toBe(true);
+
+    resolveRefreshB!(
+      jsonResponse(200, {
+        success: true,
+        data: sessionPayload("b2-access", "b2-refresh", "uB"),
+      })
+    );
+    await expect(pendingB).resolves.toMatchObject({
+      accessToken: "b2-access",
+    });
+    expect(await getAccessToken()).toBe("b2-access");
+    expect(await getRefreshToken()).toBe("b2-refresh");
+    expect(isRefreshInFlight()).toBe(false);
+  });
+
+  it("401 tardif requête A après login B → ne clear pas B et ne rejoue pas avec jetons B", async () => {
+    let resolveMeA!: (value: Response) => void;
+    const meGateA = new Promise<Response>((r) => {
+      resolveMeA = r;
+    });
+    let meCalls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/api/v1/me")) {
+          meCalls += 1;
+          if (meCalls === 1) return meGateA;
+          return jsonResponse(200, {
+            success: true,
+            data: { id: "uB", name: "B", email: "b@b.com", role: "MEMBRE", status: "Actif" },
+          });
+        }
+        if (url.includes("/api/v1/auth/logout")) {
+          return jsonResponse(200, { success: true, data: { revoked: true } });
+        }
+        if (url.includes("/api/v1/auth/login")) {
+          return jsonResponse(200, {
+            success: true,
+            data: sessionPayload("b-access", "b-refresh", "uB"),
+          });
+        }
+        return new Response("{}", { status: 404 });
+      })
+    );
+
+    const pendingA = authenticatedRequest("/api/v1/me");
+    await new Promise((r) => setTimeout(r, 10));
+    await logoutRequest();
+    await loginRequest("b@b.com", "secret");
+
+    resolveMeA(
+      jsonResponse(401, {
+        success: false,
+        error: { code: "UNAUTHENTICATED", message: "expiré" },
+      })
+    );
+    await expect(pendingA).rejects.toMatchObject({ code: "UNAUTHENTICATED" });
+    expect(await getAccessToken()).toBe("b-access");
+    expect(await getRefreshToken()).toBe("b-refresh");
+    // Pas de retry avec les jetons B
+    expect(meCalls).toBe(1);
+  });
+
+  it("révocation réelle de la session courante → clear local", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        jsonResponse(401, {
+          success: false,
+          error: { code: "UNAUTHENTICATED", message: "revoked" },
+        })
+      )
+    );
+    await expect(refreshSession()).rejects.toMatchObject({ status: 401 });
+    expect(await getRefreshToken()).toBeNull();
+    expect(await getAccessToken()).toBeNull();
+  });
+
   it("refresh NETWORK_ERROR → tokens conservés", async () => {
     vi.stubGlobal(
       "fetch",
@@ -366,6 +681,61 @@ describe("authenticatedBinaryFetch", () => {
   });
 });
 
+describe("loginRequest — changement de compte", () => {
+  beforeEach(async () => {
+    store.clear();
+    __resetRefreshFlightForTests();
+    vi.unstubAllGlobals();
+    await saveTokens("admin-access", "admin-refresh");
+  });
+
+  it("efface les tokens ADMIN avant d’enregistrer la session MEMBRE", async () => {
+    const order: string[] = [];
+    const deleteSpy = vi.mocked(SecureStore.deleteItemAsync);
+    const setSpy = vi.mocked(SecureStore.setItemAsync);
+    deleteSpy.mockImplementation(async (key: string) => {
+      order.push(`delete:${key}`);
+      store.delete(key);
+    });
+    setSpy.mockImplementation(async (key: string, value: string) => {
+      order.push(`set:${key}`);
+      store.set(key, value);
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        jsonResponse(200, {
+          success: true,
+          data: {
+            accessToken: "membre-access",
+            refreshToken: "membre-refresh",
+            accessTokenExpiresAt: "2030-01-01T00:00:00.000Z",
+            refreshTokenExpiresAt: "2030-02-01T00:00:00.000Z",
+            user: {
+              id: "m1",
+              name: "Membre",
+              email: "membre1@amaki.fr",
+              role: "MEMBRE",
+              status: "Actif",
+            },
+          },
+        })
+      )
+    );
+
+    const session = await loginRequest("membre1@amaki.fr", "password");
+    expect(session.user.role).toBe("MEMBRE");
+    expect(await getAccessToken()).toBe("membre-access");
+    expect(await getRefreshToken()).toBe("membre-refresh");
+    expect(order.indexOf(`delete:${ACCESS_KEY}`)).toBeGreaterThanOrEqual(0);
+    expect(order.indexOf(`delete:${REFRESH_KEY}`)).toBeGreaterThanOrEqual(0);
+    expect(order.indexOf(`delete:${ACCESS_KEY}`)).toBeLessThan(
+      order.indexOf(`set:${REFRESH_KEY}`)
+    );
+  });
+});
+
 describe("logout", () => {
   beforeEach(async () => {
     store.clear();
@@ -480,5 +850,237 @@ describe("fetchApiResponse FormData vs JSON", () => {
       message:
         "Serveur injoignable. Vérifiez EXPO_PUBLIC_API_URL et le réseau.",
     });
+  });
+});
+
+describe("corrélation X-Correlation-Id après refresh", () => {
+  beforeEach(async () => {
+    store.clear();
+    __resetRefreshFlightForTests();
+    vi.unstubAllGlobals();
+    await saveTokens("access-old", "refresh-1");
+  });
+
+  it("propage extraHeaders sur le retry post-401", async () => {
+    let reponsesHits = 0;
+    const fetchMock = vi.fn(async (url: string) => {
+      const u = String(url);
+      if (u.includes("/auth/refresh")) {
+        return jsonResponse(200, {
+          success: true,
+          data: {
+            accessToken: "access-new",
+            refreshToken: "refresh-2",
+            accessTokenExpiresAt: "2030-01-01T00:00:00.000Z",
+            refreshTokenExpiresAt: "2030-02-01T00:00:00.000Z",
+            user: {
+              id: "u1",
+              name: "Ada",
+              email: "a@example.com",
+              role: "MEMBRE",
+              status: "Actif",
+            },
+          },
+        });
+      }
+      if (u.includes("/reponses")) {
+        reponsesHits += 1;
+        if (reponsesHits === 1) {
+          return jsonResponse(401, {
+            success: false,
+            error: { code: "UNAUTHENTICATED", message: "expiré" },
+          });
+        }
+        return jsonResponse(200, {
+          success: true,
+          data: {
+            id: "r1",
+            estComplet: false,
+            requiredTotal: 1,
+            requiredAnswered: 1,
+          },
+        });
+      }
+      return jsonResponse(500, {
+        success: false,
+        error: { code: "INTERNAL_ERROR", message: "unexpected" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await authenticatedFetch("/api/v1/me/sondages/s1/reponses", {
+      method: "POST",
+      body: { items: [], mode: "partial" },
+      extraHeaders: { "X-Correlation-Id": "qs_retry_corr_01" },
+    });
+
+    expect(reponsesHits).toBe(2);
+    const reponseCalls = fetchMock.mock.calls.filter((c) =>
+      String(c[0]).includes("/reponses")
+    );
+    expect(reponseCalls.length).toBe(2);
+    for (const [, init] of reponseCalls as unknown as Array<
+      [string, RequestInit]
+    >) {
+      const headers = init.headers as Record<string, string>;
+      expect(headers["X-Correlation-Id"]).toBe("qs_retry_corr_01");
+    }
+  });
+});
+
+describe("session — phase 4D (epoch post-SecureStore + timeout)", () => {
+  beforeEach(async () => {
+    store.clear();
+    __resetRefreshFlightForTests();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+    vi.mocked(SecureStore.getItemAsync).mockImplementation(async (key) =>
+      store.get(key) ?? null
+    );
+  });
+
+  it("D3 : bump epoch pendant getAccessToken → fetch données non appelé", async () => {
+    await saveTokens("a-access", "a-refresh");
+    let releaseRead!: () => void;
+    const readGate = new Promise<void>((r) => {
+      releaseRead = r;
+    });
+    let accessReads = 0;
+    vi.mocked(SecureStore.getItemAsync).mockImplementation(async (key) => {
+      if (key === ACCESS_KEY) {
+        accessReads += 1;
+        // Première lecture = authenticatedRequest ; suivantes (logout) non bloquées.
+        if (accessReads === 1) await readGate;
+        return store.get(key) ?? null;
+      }
+      return store.get(key) ?? null;
+    });
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/auth/logout")) {
+        return jsonResponse(200, { success: true, data: { revoked: true } });
+      }
+      return jsonResponse(200, { success: true, data: { ok: true } });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const pending = authenticatedFetch("/api/v1/me/sondages/s1");
+    await Promise.resolve();
+    await logoutRequest();
+    releaseRead();
+    await expect(pending).rejects.toMatchObject({ code: "UNAUTHENTICATED" });
+
+    const dataCalls = fetchMock.mock.calls.filter((c) =>
+      String(c[0]).includes("/me/sondages")
+    );
+    expect(dataCalls.length).toBe(0);
+  });
+
+  it("D1 : timeout client → REQUEST_TIMEOUT", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        () =>
+          new Promise<Response>(() => {
+            /* never resolves */
+          })
+      )
+    );
+    const pending = fetchApiResponse("/api/v1/me/sondages/s1", {
+      timeoutMs: 50,
+    });
+    const assertion = expect(pending).rejects.toMatchObject({
+      code: "REQUEST_TIMEOUT",
+    });
+    await vi.advanceTimersByTimeAsync(60);
+    await assertion;
+    vi.useRealTimers();
+  });
+
+  it("A : en-têtes reçus mais corps JSON bloqué → REQUEST_TIMEOUT", async () => {
+    vi.useFakeTimers();
+    const hungBody = {
+      text: () =>
+        new Promise<string>(() => {
+          /* never resolves */
+        }),
+    } as unknown as Response;
+    Object.defineProperty(hungBody, "ok", { value: true });
+    Object.defineProperty(hungBody, "status", { value: 200 });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => hungBody)
+    );
+
+    const pending = apiRequest<{ ok: boolean }>("/api/v1/me/sondages/s1", {
+      timeoutMs: 80,
+    });
+    const assertion = expect(pending).rejects.toMatchObject({
+      code: "REQUEST_TIMEOUT",
+    });
+    await vi.advanceTimersByTimeAsync(100);
+    await assertion;
+    vi.useRealTimers();
+  });
+
+  it("A : retry après renouvellement — chaque tentative JSON a son budget corps", async () => {
+    vi.useFakeTimers();
+    await saveTokens("access-old", "refresh-tok");
+
+    let sondageAttempts = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo) => {
+        const url = String(input);
+        if (url.includes("/auth/refresh")) {
+          return Promise.resolve(
+            jsonResponse(200, {
+              success: true,
+              data: sessionPayload("access-new", "refresh-new"),
+            })
+          );
+        }
+        if (url.includes("/me/sondages")) {
+          sondageAttempts += 1;
+          if (sondageAttempts === 1) {
+            return Promise.resolve(
+              jsonResponse(401, {
+                success: false,
+                error: { code: "UNAUTHENTICATED", message: "expiré" },
+              })
+            );
+          }
+          // 2e tentative : en-têtes OK, corps bloqué
+          const hungBody = {
+            text: () =>
+              new Promise<string>(() => {
+                /* never */
+              }),
+          } as unknown as Response;
+          Object.defineProperty(hungBody, "ok", { value: true });
+          Object.defineProperty(hungBody, "status", { value: 200 });
+          return Promise.resolve(hungBody);
+        }
+        return Promise.resolve(jsonResponse(200, { success: true, data: {} }));
+      })
+    );
+
+    const pending = authenticatedFetch<{ ok: boolean }>(
+      "/api/v1/me/sondages/s1",
+      { timeoutMs: 80 }
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    const assertion = expect(pending).rejects.toMatchObject({
+      code: "REQUEST_TIMEOUT",
+    });
+    await vi.advanceTimersByTimeAsync(120);
+    await assertion;
+    expect(sondageAttempts).toBe(2);
+    vi.useRealTimers();
   });
 });

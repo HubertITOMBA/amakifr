@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
-import { ArrowLeft, ClipboardList, Loader2 } from "lucide-react";
+import { ArrowLeft, ClipboardList, Loader2, Smartphone } from "lucide-react";
 import { toast } from "react-toastify";
 import { DynamicNavbar } from "@/components/home/DynamicNavbar";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -13,7 +13,8 @@ import { SondageReponseForm } from "@/components/sondages/SondageReponseForm";
 import { getSondageForAdherent } from "@/actions/sondages";
 
 /**
- * Page adhérent : répondre à un sondage / quiz, ou consulter la synthèse après clôture.
+ * Page adhérent : répondre à un sondage / quiz classique, ou message
+ * d’orientation pour un Quiz en direct (participation mobile uniquement).
  */
 export default function SondageReponsePage() {
   const params = useParams();
@@ -42,6 +43,9 @@ export default function SondageReponsePage() {
 
   const kindLabel = data?.kindLabel ?? data?.kind ?? "Sondage";
   const synthese = data?.synthesePersonnelle;
+  const webLiveBlocked =
+    Boolean(data && "webLiveBlocked" in data && data.webLiveBlocked) ||
+    Boolean(data?.modeEnDirect);
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-slate-50 to-blue-50 dark:from-slate-900 dark:to-slate-800">
@@ -51,7 +55,7 @@ export default function SondageReponsePage() {
         <Link href="/user/profile" className="inline-block mb-6">
           <Button variant="outline" size="sm" className="border-slate-300">
             <ArrowLeft className="h-4 w-4 mr-1" />
-            Retour au profil
+            Retour à la liste des sondages
           </Button>
         </Link>
 
@@ -100,14 +104,38 @@ export default function SondageReponsePage() {
                   })}
                 </p>
               </CardHeader>
-              {data.introduction && (
+              {!webLiveBlocked && data.introduction ? (
                 <CardContent className="pt-4 pb-0">
                   <p className="text-sm text-muted-foreground whitespace-pre-wrap">{data.introduction}</p>
                 </CardContent>
-              )}
+              ) : null}
             </Card>
 
-            {data.modifiable ? (
+            {webLiveBlocked ? (
+              <Card className="border-blue-200 shadow-sm">
+                <CardHeader className="pb-2">
+                  <CardTitle className="text-base flex items-center gap-2">
+                    <Smartphone className="h-4 w-4 text-blue-600" />
+                    {"webLiveTitle" in data && data.webLiveTitle
+                      ? data.webLiveTitle
+                      : "Quiz en direct"}
+                  </CardTitle>
+                </CardHeader>
+                <CardContent className="space-y-4">
+                  <p className="text-sm text-slate-800">
+                    {"webLiveMessage" in data && data.webLiveMessage
+                      ? data.webLiveMessage
+                      : "Ce Quiz en direct est accessible depuis l’application mobile AMAKI."}
+                  </p>
+                  <Link href="/user/profile">
+                    <Button variant="outline" size="sm" className="border-slate-300">
+                      <ArrowLeft className="h-4 w-4 mr-1" />
+                      Retour à la liste des sondages
+                    </Button>
+                  </Link>
+                </CardContent>
+              </Card>
+            ) : data.modifiable ? (
               <SondageReponseForm
                 sondageId={id}
                 questions={data.questions}
@@ -182,11 +210,11 @@ export default function SondageReponsePage() {
               </Card>
             )}
 
-            {data.conclusion && (
+            {!webLiveBlocked && data.conclusion ? (
               <p className="text-sm text-muted-foreground text-center whitespace-pre-wrap px-2">
                 {data.conclusion}
               </p>
-            )}
+            ) : null}
           </div>
         )}
       </div>

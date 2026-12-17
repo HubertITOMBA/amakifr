@@ -1,14 +1,16 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { UserRole } from "@prisma/client";
 
-const { findUnique, update, auth } = vi.hoisted(() => ({
+const { findUnique, update, auth, userFindUnique } = vi.hoisted(() => ({
   findUnique: vi.fn(),
   update: vi.fn(),
   auth: vi.fn(),
+  userFindUnique: vi.fn(),
 }));
 
 vi.mock("@/lib/db", () => ({
   db: {
+    user: { findUnique: userFindUnique },
     sondage: { findUnique, update },
   },
 }));
@@ -35,6 +37,13 @@ describe("updateSondageDates", () => {
     findUnique.mockReset();
     update.mockReset();
     auth.mockReset();
+    userFindUnique.mockReset();
+    userFindUnique.mockImplementation(async ({ where }: { where: { id: string } }) => {
+      if (where.id === "admin") {
+        return { id: "admin", role: UserRole.ADMIN, status: "Actif" };
+      }
+      return { id: where.id, role: UserRole.MEMBRE, status: "Actif" };
+    });
   });
 
   it("refuse non admin", async () => {
@@ -75,8 +84,8 @@ describe("updateSondageDates", () => {
     findUnique.mockResolvedValue({
       id: "s1",
       status: "Ouvert",
-      dateDebut: new Date("2026-03-01"),
-      dateFin: new Date("2026-12-01"),
+      dateDebut: new Date("2027-03-01"),
+      dateFin: new Date("2027-12-01"),
       _count: { reponses: 5 },
     });
     update.mockResolvedValue({

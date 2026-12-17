@@ -60,7 +60,9 @@ export function buildSondageSynthesePDF(doc: jsPDF, synthese: SondageSynthese): 
   doc.text(`Statut : ${synthese.status}`, MARGIN, y);
   y += LINE;
   doc.text(
-    `Participation : ${synthese.totalReponses} réponse(s) sur ${synthese.totalAdherentsActifs} adhérent(s) actifs (${synthese.tauxParticipation} %)`,
+    synthese.effectifHistoriqueDisponible && synthese.tauxParticipation != null
+      ? `Participation : ${synthese.totalReponses} réponse(s) sur ${synthese.totalAdherentsActifs} adhérent(s) éligibles à la clôture (${synthese.tauxParticipation} %)`
+      : `Réponses enregistrées : ${synthese.totalReponses} (effectif éligible à la clôture non conservé — taux global non calculé)`,
     MARGIN,
     y
   );

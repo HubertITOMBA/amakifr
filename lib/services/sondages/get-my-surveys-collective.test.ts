@@ -7,18 +7,24 @@ const {
   findUniqueSondage,
   findUniqueReponse,
   countAdherent,
+  findManyAdherent,
+  findUniqueUser,
 } = vi.hoisted(() => ({
   findUniqueAdherent: vi.fn(),
   findUniqueSondage: vi.fn(),
   findUniqueReponse: vi.fn(),
   countAdherent: vi.fn(),
+  findManyAdherent: vi.fn(),
+  findUniqueUser: vi.fn(),
 }));
 
 vi.mock("@/lib/db", () => ({
   db: {
+    user: { findUnique: findUniqueUser },
     adherent: {
       findUnique: findUniqueAdherent,
       count: countAdherent,
+      findMany: findManyAdherent,
     },
     sondage: { findUnique: findUniqueSondage },
     sondageReponse: { findUnique: findUniqueReponse },
@@ -80,7 +86,11 @@ describe("résultats collectifs vs synthèse personnelle", () => {
     findUniqueSondage.mockReset();
     findUniqueReponse.mockReset();
     countAdherent.mockReset();
+    findManyAdherent.mockReset();
+    findUniqueUser.mockReset();
     findUniqueAdherent.mockResolvedValue({ id: "adh-A" });
+    findUniqueUser.mockResolvedValue({ status: "Actif" });
+    findManyAdherent.mockResolvedValue([{ id: "adh-A" }]);
   });
 
   it("détail non répondu : questions + message, collectifs masqués", async () => {
@@ -131,6 +141,7 @@ describe("résultats collectifs vs synthèse personnelle", () => {
       reponses: [
         {
           id: "r1",
+          adherentId: "adh-A",
           items: [
             {
               id: "i1",

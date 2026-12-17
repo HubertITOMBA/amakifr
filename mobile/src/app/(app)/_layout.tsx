@@ -1,17 +1,56 @@
 import { Tabs } from "expo-router";
-import { Pressable, StyleSheet, View } from "react-native";
+import {
+  Pressable,
+  StyleSheet,
+  Text,
+  useWindowDimensions,
+  View,
+  type ColorValue,
+} from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { AmakiStackHeader } from "@/components/layout/amaki-stack-header";
 import { TabBarIcon } from "@/components/tab-bar-icon";
 import { formatTabUnreadBadge } from "@/api/notifications-state";
 import { AmakiColors } from "@/constants/theme";
+import {
+  TAB_BAR_HOME_DISC,
+  TAB_BAR_ICON_SLOT,
+  TAB_BAR_LABEL_FONT_SIZE,
+  TAB_BAR_MIN_BOTTOM_INSET,
+  TAB_BAR_MIN_TOUCH_DP,
+  TAB_BAR_PAD_TOP,
+  tabBarTotalHeight,
+} from "@/features/layout/tab-bar-layout";
 import { UnreadCountProvider, useUnreadCount } from "@/hooks/unread-count";
 import { PushNotificationsBootstrap } from "@/hooks/push-notifications-bootstrap";
 
+/**
+ * Libellé d’onglet — jusqu’à 2 lignes, scaling système conservé (A54-03).
+ */
+function TabBarLabelText({
+  color,
+  children,
+}: {
+  color: ColorValue;
+  children: string;
+}) {
+  return (
+    <Text
+      style={[styles.tabLabel, { color }]}
+      numberOfLines={2}
+      allowFontScaling
+    >
+      {children}
+    </Text>
+  );
+}
+
 function AppTabs() {
   const insets = useSafeAreaInsets();
+  const { fontScale } = useWindowDimensions();
   const { unreadCount, refreshUnreadCount } = useUnreadCount();
-  const tabBarHeight = 64 + Math.max(insets.bottom, 8);
+  const bottomPad = Math.max(insets.bottom, TAB_BAR_MIN_BOTTOM_INSET);
+  const barHeight = tabBarTotalHeight(fontScale, insets.bottom);
   const badge = formatTabUnreadBadge(unreadCount);
 
   return (
@@ -24,14 +63,26 @@ function AppTabs() {
         sceneStyle: { backgroundColor: AmakiColors.background },
         tabBarActiveTintColor: AmakiColors.primary,
         tabBarInactiveTintColor: AmakiColors.textMuted,
+        tabBarAllowFontScaling: true,
         tabBarStyle: {
           backgroundColor: AmakiColors.surface,
           borderTopColor: AmakiColors.border,
-          height: tabBarHeight,
-          paddingBottom: Math.max(insets.bottom, 8),
-          paddingTop: 6,
+          height: barHeight,
+          paddingBottom: bottomPad,
+          paddingTop: TAB_BAR_PAD_TOP,
         },
-        tabBarLabelStyle: { fontSize: 11, fontWeight: "600" },
+        tabBarItemStyle: {
+          minHeight: TAB_BAR_MIN_TOUCH_DP,
+          paddingVertical: 2,
+        },
+        tabBarIconStyle: {
+          width: TAB_BAR_ICON_SLOT,
+          height: TAB_BAR_ICON_SLOT,
+        },
+        tabBarLabelStyle: {
+          fontSize: TAB_BAR_LABEL_FONT_SIZE,
+          fontWeight: "600",
+        },
       }}
     >
       <Tabs.Screen
@@ -39,17 +90,23 @@ function AppTabs() {
         options={{
           title: "Accueil",
           headerShown: false,
+          tabBarLabel: ({ color }) => (
+            <TabBarLabelText color={color}>Accueil</TabBarLabelText>
+          ),
           tabBarIcon: ({ focused }) => (
-            <View
-              style={[
-                styles.homeIconWrap,
-                focused ? styles.homeIconActive : styles.homeIconIdle,
-              ]}
-            >
-              <TabBarIcon
-                name="home"
-                color={focused ? AmakiColors.surface : AmakiColors.primary}
-              />
+            <View style={styles.iconSlot}>
+              <View
+                style={[
+                  styles.homeDisc,
+                  focused ? styles.homeIconActive : styles.homeIconIdle,
+                ]}
+              >
+                <TabBarIcon
+                  name="home"
+                  fontScale={fontScale}
+                  color={focused ? AmakiColors.surface : AmakiColors.primary}
+                />
+              </View>
             </View>
           ),
           tabBarButton: (props) => (
@@ -76,9 +133,17 @@ function AppTabs() {
         name="cotisations"
         options={{
           title: "Mes cotisations",
-          tabBarLabel: "Cotisations",
+          tabBarLabel: ({ color }) => (
+            <TabBarLabelText color={color}>Cotisations</TabBarLabelText>
+          ),
           tabBarIcon: ({ color }) => (
-            <TabBarIcon name="cotisations" color={color} />
+            <View style={styles.iconSlot}>
+              <TabBarIcon
+                name="cotisations"
+                color={color}
+                fontScale={fontScale}
+              />
+            </View>
           ),
         }}
       />
@@ -92,8 +157,17 @@ function AppTabs() {
             color: AmakiColors.surface,
             fontSize: 10,
           },
+          tabBarLabel: ({ color }) => (
+            <TabBarLabelText color={color}>Notifications</TabBarLabelText>
+          ),
           tabBarIcon: ({ color }) => (
-            <TabBarIcon name="notifications" color={color} />
+            <View style={styles.iconSlot}>
+              <TabBarIcon
+                name="notifications"
+                color={color}
+                fontScale={fontScale}
+              />
+            </View>
           ),
         }}
         listeners={{
@@ -107,7 +181,14 @@ function AppTabs() {
         options={{
           title: "Profil",
           headerShown: false,
-          tabBarIcon: ({ color }) => <TabBarIcon name="profil" color={color} />,
+          tabBarLabel: ({ color }) => (
+            <TabBarLabelText color={color}>Profil</TabBarLabelText>
+          ),
+          tabBarIcon: ({ color }) => (
+            <View style={styles.iconSlot}>
+              <TabBarIcon name="profil" color={color} fontScale={fontScale} />
+            </View>
+          ),
         }}
       />
       <Tabs.Screen
@@ -207,14 +288,21 @@ const styles = StyleSheet.create({
     flex: 1,
     alignItems: "center",
     justifyContent: "center",
+    minHeight: TAB_BAR_MIN_TOUCH_DP,
   },
-  homeIconWrap: {
-    width: 48,
-    height: 48,
-    borderRadius: 24,
+  /** Slot identique pour les 4 onglets — aligne pictogrammes et libellés. */
+  iconSlot: {
+    width: TAB_BAR_ICON_SLOT,
+    height: TAB_BAR_ICON_SLOT,
     alignItems: "center",
     justifyContent: "center",
-    marginTop: -10,
+  },
+  homeDisc: {
+    width: TAB_BAR_HOME_DISC,
+    height: TAB_BAR_HOME_DISC,
+    borderRadius: TAB_BAR_HOME_DISC / 2,
+    alignItems: "center",
+    justifyContent: "center",
   },
   homeIconActive: {
     backgroundColor: AmakiColors.primary,
@@ -228,5 +316,10 @@ const styles = StyleSheet.create({
     backgroundColor: AmakiColors.primarySoft,
     borderWidth: 1,
     borderColor: AmakiColors.primaryBorder,
+  },
+  tabLabel: {
+    fontSize: TAB_BAR_LABEL_FONT_SIZE,
+    fontWeight: "600",
+    textAlign: "center",
   },
 });

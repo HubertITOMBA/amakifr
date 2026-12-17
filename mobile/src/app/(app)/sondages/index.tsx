@@ -143,7 +143,11 @@ export default function SondagesScreen() {
           <Pressable
             onPress={() => router.push(`/sondages/${item.id}`)}
             accessibilityRole="button"
-            accessibilityLabel={`Ouvrir le sondage ${item.sujet}`}
+            accessibilityLabel={`Ouvrir le ${
+              item.kind === "Quiz" ? "Quiz" : "sondage"
+            } ${item.sujet}${item.modeEnDirect ? ", En direct" : ""}${
+              !item.modifiable ? ", Terminé" : ""
+            }`}
           >
             <Card style={styles.card}>
               <Text style={styles.title} numberOfLines={2}>

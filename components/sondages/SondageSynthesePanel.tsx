@@ -10,6 +10,7 @@ import {
   generateSondageSynthesePdf,
   getSondageSyntheseAdmin,
 } from "@/actions/sondages";
+import { formatReponseCount } from "@/lib/sondages-admin-participation";
 
 type SyntheseData = NonNullable<
   Awaited<ReturnType<typeof getSondageSyntheseAdmin>>["data"]
@@ -101,58 +102,67 @@ export function SondageSynthesePanel({ sondageId }: SondageSynthesePanelProps) {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap gap-2 justify-between items-start">
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 flex-1">
-          <MiniStat
-            label="Réponses"
-            value={synthese.totalReponses}
-            tone="blue"
-          />
-          <MiniStat
-            label="Adhérents actifs"
-            value={synthese.totalAdherentsActifs}
-            tone="sky"
-          />
-          <MiniStat
-            label="Taux"
-            value={`${synthese.tauxParticipation} %`}
-            tone="teal"
-          />
-          <MiniStat
-            label="Questions"
-            value={synthese.questions.length}
-            tone="indigo"
-          />
-        </div>
-        <div className="flex gap-2 shrink-0">
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={handlePrint}
-            disabled={exporting}
-            className="border-blue-300"
-          >
-            {exporting ? (
-              <Loader2 className="h-4 w-4 animate-spin" />
-            ) : (
-              <Printer className="h-4 w-4 mr-1" />
-            )}
-            Imprimer
-          </Button>
-          <Button
-            size="sm"
-            onClick={handleExportPdf}
-            disabled={exporting}
-            className="bg-blue-600 hover:bg-blue-700"
-          >
-            {exporting ? (
-              <Loader2 className="h-4 w-4 animate-spin" />
-            ) : (
-              <Download className="h-4 w-4 mr-1" />
-            )}
-            Export PDF
-          </Button>
-        </div>
+      {/* Actions d'export : ligne dédiée, séparée de la grille d'indicateurs */}
+      <div className="flex flex-wrap justify-end gap-2 print:hidden">
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={handlePrint}
+          disabled={exporting}
+          className="border-blue-300"
+        >
+          {exporting ? (
+            <Loader2 className="h-4 w-4 animate-spin" />
+          ) : (
+            <Printer className="h-4 w-4 mr-1" />
+          )}
+          Imprimer
+        </Button>
+        <Button
+          size="sm"
+          onClick={handleExportPdf}
+          disabled={exporting}
+          className="bg-blue-600 hover:bg-blue-700"
+        >
+          {exporting ? (
+            <Loader2 className="h-4 w-4 animate-spin" />
+          ) : (
+            <Download className="h-4 w-4 mr-1" />
+          )}
+          Export PDF
+        </Button>
+      </div>
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3 min-w-0">
+        <MiniStat
+          label="Réponses"
+          value={synthese.totalReponses}
+          tone="blue"
+        />
+        <MiniStat
+          label="Effectif à la clôture"
+          value={
+            synthese.effectifHistoriqueDisponible
+              ? synthese.totalAdherentsActifs
+              : "Non conservé"
+          }
+          tone="sky"
+        />
+        <MiniStat
+          label="Taux global"
+          value={
+            synthese.effectifHistoriqueDisponible &&
+            synthese.tauxParticipation != null
+              ? `${synthese.tauxParticipation} %`
+              : "Non calculable"
+          }
+          tone="teal"
+        />
+        <MiniStat
+          label="Questions"
+          value={synthese.questions.length}
+          tone="indigo"
+        />
       </div>
 
       <p className="text-xs text-muted-foreground">
@@ -176,7 +186,7 @@ export function SondageSynthesePanel({ sondageId }: SondageSynthesePanelProps) {
                 <CardTitle className="text-sm font-medium leading-snug">
                   {question.ordre + 1}. {question.libelle}
                   <Badge variant="outline" className="ml-2 text-xs">
-                    {question.participations} réponse(s)
+                    {formatReponseCount(question.participations)}
                   </Badge>
                 </CardTitle>
               </CardHeader>
@@ -289,11 +299,15 @@ function MiniStat({
 }) {
   const t = MINI_STAT_TONES[tone];
   return (
-    <div className={`rounded-lg border p-3 text-center ${t.box}`}>
-      <p className="text-[10px] uppercase tracking-wide text-slate-600 dark:text-slate-300 print:text-slate-700">
+    <div className={`min-w-0 rounded-lg border p-3 text-center ${t.box}`}>
+      <p className="whitespace-normal break-words text-[10px] uppercase tracking-wide text-slate-600 dark:text-slate-300 print:text-slate-700">
         {label}
       </p>
-      <p className={`text-lg font-bold tabular-nums ${t.value}`}>{value}</p>
+      <p
+        className={`whitespace-normal break-words text-lg font-bold tabular-nums ${t.value}`}
+      >
+        {value}
+      </p>
     </div>
   );
 }

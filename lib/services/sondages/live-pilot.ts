@@ -3,23 +3,21 @@ import type { AuthContext } from "@/lib/auth-context";
 import { db } from "@/lib/db";
 import { ServiceError } from "@/lib/service-error";
 import {
+  getSondageStatutEffectif,
   isQuestionLiveOuverte,
   isSondageModifiable,
   sondageQuestionLiveEtatLabel,
 } from "@/lib/sondages";
-import { SondageKind, SondageQuestionLiveEtat, SondageStatus } from "@prisma/client";
-
-export type LivePilotOpts = {
-  /**
-   * Barrière de test après `FOR UPDATE` sur la question, avant mutation liveEtat.
-   */
-  afterQuestionLocked?: () => Promise<void>;
-  /**
-   * Barrière de test après verrouillage de toutes les questions du quiz
-   * (ouverture concurrente), avant mutation liveEtat.
-   */
-  afterQuestionsLocked?: () => Promise<void>;
-};
+import {
+  livePilotQuestionPosition,
+  sortLivePilotQuestionsByOrdre,
+} from "@/lib/sondages-live-pilot-display";
+import {
+  Prisma,
+  SondageKind,
+  SondageQuestionLiveEtat,
+  SondageStatus,
+} from "@prisma/client";
 
 const IdSchema = z.object({
   sondageId: z.string().min(1),
@@ -33,43 +31,113 @@ type LiveQuestionRow = {
   liveEtat: SondageQuestionLiveEtat;
 };
 
+type LiveQuizLoaded = {
+  id: string;
+  sujet: string;
+  status: SondageStatus;
+  kind: SondageKind;
+  modeEnDirect: boolean;
+  dateDebut: Date;
+  dateFin: Date;
+  questions: LiveQuestionRow[];
+};
+
+export type LivePilotSnapshot = ReturnType<typeof buildLivePilotSnapshot>;
+
+export type LivePilotQuizDto = {
+  id: string;
+  sujet: string;
+  status: SondageStatus;
+  /** Statut effectif (dates incluses) — Cloture si échéance dépassée. */
+  statutEffectif: SondageStatus;
+  modeEnDirect: boolean;
+  modifiable: boolean;
+  snapshot: LivePilotSnapshot;
+};
+
+export type LivePilotCommandResult = {
+  /** true si cette commande a effectué la transition */
+  applied: boolean;
+  /** Message à afficher (succès ou conflit concurrent) */
+  message: string;
+  quiz: LivePilotQuizDto;
+};
+
 /**
- * Charge un quiz En direct pour le pilote ADMIN (ou vérif interne).
+ * Hooks de test uniquement (barrières déterministes).
+ * Inactifs en production : aucun appelant métier ne les passe.
+ * Les barrières s’exécutent après `FOR UPDATE` sur la ligne sondage,
+ * avant la mutation d’état (même sémantique de sérialisation que le tip,
+ * granularité verrou = sondage côté WIP).
  */
-async function loadLiveQuizOrThrow(sondageId: string) {
-  const sondage = await db.sondage.findUnique({
-    where: { id: sondageId },
-    include: {
-      questions: {
-        orderBy: { ordre: "asc" },
-        select: {
-          id: true,
-          ordre: true,
-          libelle: true,
-          liveEtat: true,
-          type: true,
-        },
-      },
-    },
-  });
-  if (!sondage) throw new ServiceError("NOT_FOUND", "Quiz introuvable");
-  if (sondage.kind !== SondageKind.Quiz) {
-    throw new ServiceError(
-      "VALIDATION_ERROR",
-      "Le mode En direct est réservé aux quiz"
-    );
+export type LivePilotOpts = {
+  /**
+   * Après verrou sondage, avant mutation (fermeture / révélation).
+   * Nom historique tip : verrou question.
+   */
+  afterQuestionLocked?: () => Promise<void>;
+  /**
+   * Après verrou sondage, avant mutation (ouverture / openNext).
+   * Nom historique tip : verrou multi-questions.
+   */
+  afterQuestionsLocked?: () => Promise<void>;
+};
+
+export type LivePilotListItemDto = {
+  id: string;
+  sujet: string;
+  status: SondageStatus;
+  statutEffectif: SondageStatus;
+  pilotable: boolean;
+  questionCount: number;
+  focus: {
+    ordre: number;
+    libelle: string;
+    liveEtat: SondageQuestionLiveEtat;
+    liveEtatLabel: string;
+  } | null;
+};
+
+/**
+ * Garde synchrone : rôle ADMIN. Le statut **actif** est relu en base
+ * par {@link assertLivePilotReady} avant toute mutation.
+ */
+export function assertCanPilotLiveQuiz(actor: AuthContext | null): void {
+  if (!actor || String(actor.role) !== "ADMIN") {
+    throw new ServiceError("FORBIDDEN", "Non autorisé");
   }
-  if (!sondage.modeEnDirect) {
-    throw new ServiceError(
-      "VALIDATION_ERROR",
-      "Ce quiz n’est pas en mode En direct"
-    );
+  if (actor.status && String(actor.status) !== "Actif") {
+    throw new ServiceError("FORBIDDEN", "Non autorisé");
   }
-  return sondage;
 }
 
 /**
- * Résumé pilote : question active + liste des états.
+ * Relit le compte en base : ADMIN **Actif** requis (session obsolète refusée).
+ */
+export async function assertLivePilotReady(
+  actor: AuthContext | null
+): Promise<void> {
+  assertCanPilotLiveQuiz(actor);
+  const user = await db.user.findUnique({
+    where: { id: actor!.userId },
+    select: { role: true, status: true },
+  });
+  if (
+    !user ||
+    String(user.role) !== "ADMIN" ||
+    String(user.status) !== "Actif"
+  ) {
+    throw new ServiceError("FORBIDDEN", "Non autorisé");
+  }
+}
+
+/**
+ * Snapshot pilote : question active + liste des états.
+ *
+ * Aligné sur le panneau Web (`SondageLivePilotPanel`) :
+ * - `questionFocusId` = question Ouverte, sinon dernière Fermee/CorrigeRevele ;
+ * - **jamais** une question encore EnAttente (sinon le bouton « Ouvrir » disparaît) ;
+ * - `nextQuestionId` = première EnAttente (cible de `open_next`).
  */
 export function buildLivePilotSnapshot(questions: LiveQuestionRow[]) {
   const ouverte = questions.find((q) => q.liveEtat === "Ouverte") ?? null;
@@ -78,7 +146,6 @@ export function buildLivePilotSnapshot(questions: LiveQuestionRow[]) {
     [...questions].reverse().find(
       (q) => q.liveEtat === "Fermee" || q.liveEtat === "CorrigeRevele"
     ) ??
-    questions.find((q) => q.liveEtat === "EnAttente") ??
     null;
   const nextEnAttente =
     questions.find((q) => q.liveEtat === "EnAttente") ?? null;
@@ -98,179 +165,378 @@ export function buildLivePilotSnapshot(questions: LiveQuestionRow[]) {
   };
 }
 
+function toQuizDto(sondage: LiveQuizLoaded): LivePilotQuizDto {
+  return {
+    id: sondage.id,
+    sujet: sondage.sujet,
+    status: sondage.status,
+    statutEffectif: getSondageStatutEffectif(sondage),
+    modeEnDirect: sondage.modeEnDirect,
+    modifiable: isSondageModifiable(sondage),
+    snapshot: buildLivePilotSnapshot(sondage.questions),
+  };
+}
+
+/**
+ * Libellé d'état pour le résumé d'un quiz terminé.
+ * Les questions jamais ouvertes affichent « Non diffusée ».
+ */
+export function liveEtatLabelForTerminatedQuiz(
+  liveEtat: SondageQuestionLiveEtat | string
+): string {
+  if (liveEtat === "EnAttente") return "Non diffusée";
+  return sondageQuestionLiveEtatLabel(liveEtat as SondageQuestionLiveEtat);
+}
+
+function commandResult(
+  applied: boolean,
+  message: string,
+  sondage: LiveQuizLoaded
+): LivePilotCommandResult {
+  return { applied, message, quiz: toQuizDto(sondage) };
+}
+
+/**
+ * Message de succès « ouvrir suivante » — numéro = position 1-based WEB-01
+ * sur l’ensemble des questions (pas `ordre + 1`).
+ *
+ * @param questions - Toutes les questions du quiz (référence complète)
+ * @param openedQuestionId - Question qui vient d’être ouverte
+ */
+export function formatOpenNextLiveQuestionSuccessMessage(
+  questions: ReadonlyArray<{ id: string; ordre: number }>,
+  openedQuestionId: string
+): string {
+  const position = livePilotQuestionPosition(
+    sortLivePilotQuestionsByOrdre(questions),
+    openedQuestionId
+  );
+  if (position == null) {
+    return "Question ouverte aux réponses";
+  }
+  return `Question ${position} ouverte aux réponses`;
+}
+
+async function loadLiveQuizRows(
+  client: Prisma.TransactionClient | typeof db,
+  sondageId: string
+): Promise<LiveQuizLoaded> {
+  const sondage = await client.sondage.findUnique({
+    where: { id: sondageId },
+    select: {
+      id: true,
+      sujet: true,
+      status: true,
+      kind: true,
+      modeEnDirect: true,
+      dateDebut: true,
+      dateFin: true,
+      questions: {
+        orderBy: { ordre: "asc" },
+        select: {
+          id: true,
+          ordre: true,
+          libelle: true,
+          liveEtat: true,
+        },
+      },
+    },
+  });
+  if (!sondage) throw new ServiceError("NOT_FOUND", "Quiz introuvable");
+  if (sondage.kind !== SondageKind.Quiz) {
+    throw new ServiceError(
+      "VALIDATION_ERROR",
+      "Le mode En direct est réservé aux quiz"
+    );
+  }
+  if (!sondage.modeEnDirect) {
+    throw new ServiceError(
+      "VALIDATION_ERROR",
+      "Ce quiz n’est pas en mode En direct"
+    );
+  }
+  return {
+    id: sondage.id,
+    sujet: sondage.sujet,
+    status: sondage.status,
+    kind: sondage.kind,
+    modeEnDirect: sondage.modeEnDirect,
+    dateDebut: sondage.dateDebut,
+    dateFin: sondage.dateFin,
+    questions: sondage.questions,
+  };
+}
+
+/**
+ * Charge un quiz En direct (hors transaction).
+ */
+async function loadLiveQuizOrThrow(sondageId: string) {
+  return loadLiveQuizRows(db, sondageId);
+}
+
+type LivePilotLockBarrier = "question" | "questions";
+
+/**
+ * Verrouille la ligne sondage (FOR UPDATE) puis exécute la mutation.
+ * Barrières de test optionnelles après acquisition du verrou.
+ */
+async function withLivePilotLock<T>(
+  sondageId: string,
+  fn: (tx: Prisma.TransactionClient, sondage: LiveQuizLoaded) => Promise<T>,
+  opts: LivePilotOpts = {},
+  barrier: LivePilotLockBarrier = "question"
+): Promise<T> {
+  const hasBarrier =
+    (barrier === "questions" && !!opts.afterQuestionsLocked) ||
+    (barrier === "question" && !!opts.afterQuestionLocked);
+  return db.$transaction(
+    async (tx) => {
+      const locked = await tx.$queryRaw<Array<{ id: string }>>`
+      SELECT id FROM sondages WHERE id = ${sondageId} FOR UPDATE
+    `;
+      if (locked.length === 0) {
+        throw new ServiceError("NOT_FOUND", "Quiz introuvable");
+      }
+      if (barrier === "questions" && opts.afterQuestionsLocked) {
+        await opts.afterQuestionsLocked();
+      }
+      if (barrier === "question" && opts.afterQuestionLocked) {
+        await opts.afterQuestionLocked();
+      }
+      const sondage = await loadLiveQuizRows(tx, sondageId);
+      return fn(tx, sondage);
+    },
+    hasBarrier
+      ? { maxWait: 15_000, timeout: 30_000 }
+      : undefined
+  );
+}
+
+/**
+ * Liste par défaut : quiz En direct actuellement ouverts et pilotables
+ * (status Ouvert + fenêtre de dates active). Les clôturés ne sont pas
+ * proposés ici ; le détail reste accessible par id direct.
+ */
+export async function listLiveQuizzesForPilot(
+  actor: AuthContext
+): Promise<LivePilotListItemDto[]> {
+  await assertLivePilotReady(actor);
+
+  const now = new Date();
+  const rows = await db.sondage.findMany({
+    where: {
+      kind: SondageKind.Quiz,
+      modeEnDirect: true,
+      status: SondageStatus.Ouvert,
+      dateDebut: { lte: now },
+      dateFin: { gte: now },
+    },
+    orderBy: [{ createdAt: "desc" }],
+    select: {
+      id: true,
+      sujet: true,
+      status: true,
+      dateDebut: true,
+      dateFin: true,
+      questions: {
+        orderBy: { ordre: "asc" },
+        select: {
+          id: true,
+          ordre: true,
+          libelle: true,
+          liveEtat: true,
+        },
+      },
+    },
+  });
+
+  return rows
+    .filter((row) => isSondageModifiable(row, now))
+    .map((row) => {
+      const snap = buildLivePilotSnapshot(row.questions);
+      // Aperçu liste : focus en cours, sinon prochaine à ouvrir (EnAttente).
+      const focus =
+        row.questions.find((q) => q.id === snap.questionFocusId) ??
+        row.questions.find((q) => q.id === snap.nextQuestionId) ??
+        null;
+      const statutEffectif = getSondageStatutEffectif(row, now);
+      return {
+        id: row.id,
+        sujet: row.sujet,
+        status: row.status,
+        statutEffectif,
+        pilotable: true,
+        questionCount: row.questions.length,
+        focus: focus
+          ? {
+              ordre: focus.ordre,
+              libelle: focus.libelle,
+              liveEtat: focus.liveEtat,
+              liveEtatLabel: sondageQuestionLiveEtatLabel(focus.liveEtat),
+            }
+          : null,
+      };
+    });
+}
+
+/**
+ * Détail pilote d'un quiz En direct.
+ */
+export async function getLivePilotQuiz(
+  actor: AuthContext,
+  sondageId: string
+): Promise<LivePilotQuizDto> {
+  await assertLivePilotReady(actor);
+  const parsed = IdSchema.parse({ sondageId });
+  const sondage = await loadLiveQuizOrThrow(parsed.sondageId);
+  return toQuizDto(sondage);
+}
+
 /**
  * Ouvre une question aux réponses (une seule à la fois).
- * Verrouille toutes les questions du quiz (`FOR UPDATE` ordonné) pour
- * empêcher deux admins d’ouvrir deux questions distinctes en parallèle.
- *
- * @param _actor - Réservé (ADMIN via actions)
- * @param sondageId - Quiz en direct
- * @param questionId - Question à ouvrir
- * @param opts - Hooks de test (barrières)
  */
 export async function openLiveQuestion(
-  _actor: AuthContext | null,
+  actor: AuthContext | null,
   sondageId: string,
   questionId: string,
   opts: LivePilotOpts = {}
-) {
-  const sondage = await loadLiveQuizOrThrow(sondageId);
-  if (sondage.status !== SondageStatus.Ouvert) {
-    throw new ServiceError(
-      "FORBIDDEN",
-      "Le quiz doit être ouvert pour piloter les questions"
-    );
-  }
-  if (!isSondageModifiable(sondage)) {
-    throw new ServiceError("FORBIDDEN", "Ce quiz est clôturé");
-  }
+): Promise<LivePilotCommandResult> {
+  await assertLivePilotReady(actor);
+  const parsed = IdSchema.parse({ sondageId, questionId });
 
-  const target = sondage.questions.find((q) => q.id === questionId);
-  if (!target) {
-    throw new ServiceError("NOT_FOUND", "Question introuvable");
-  }
-  if (target.liveEtat === "Ouverte") {
-    return buildLivePilotSnapshot(sondage.questions);
-  }
-  if (target.liveEtat === "CorrigeRevele" || target.liveEtat === "Fermee") {
-    throw new ServiceError(
-      "VALIDATION_ERROR",
-      "Cette question a déjà été diffusée ; ouvrez la suivante"
-    );
-  }
-
-  await db.$transaction(async (tx) => {
-    // Ordre stable (ordre ASC) : évite les deadlocks entre ouvertures concurrentes.
-    await tx.$queryRaw`
-      SELECT id FROM sondage_questions
-      WHERE "sondageId" = ${sondageId}
-      ORDER BY ordre ASC
-      FOR UPDATE
-    `;
-    if (opts.afterQuestionsLocked) {
-      await opts.afterQuestionsLocked();
+  return withLivePilotLock(parsed.sondageId, async (tx, sondage) => {
+    if (sondage.status !== SondageStatus.Ouvert) {
+      throw new ServiceError(
+        "FORBIDDEN",
+        "Le quiz doit être ouvert pour piloter les questions"
+      );
+    }
+    if (!isSondageModifiable(sondage)) {
+      throw new ServiceError("FORBIDDEN", "Ce quiz est clôturé");
     }
 
-    const autreOuverte = await tx.sondageQuestion.findFirst({
-      where: {
-        sondageId,
-        liveEtat: SondageQuestionLiveEtat.Ouverte,
-        NOT: { id: questionId },
-      },
-      select: { id: true },
-    });
-    if (autreOuverte) {
-      throw new ServiceError(
-        "VALIDATION_ERROR",
-        "Fermez d’abord la question actuellement ouverte"
+    const target = sondage.questions.find((q) => q.id === parsed.questionId);
+    if (!target) {
+      throw new ServiceError("NOT_FOUND", "Question introuvable");
+    }
+    if (target.liveEtat === "Ouverte") {
+      return commandResult(
+        false,
+        "Cette question est déjà ouverte (état actualisé).",
+        sondage
+      );
+    }
+    if (target.liveEtat === "CorrigeRevele" || target.liveEtat === "Fermee") {
+      return commandResult(
+        false,
+        "Un autre animateur a déjà diffusé cette question ; ouvrez la suivante.",
+        sondage
       );
     }
 
-    const opened = await tx.sondageQuestion.updateMany({
-      where: {
-        id: questionId,
-        liveEtat: SondageQuestionLiveEtat.EnAttente,
-      },
+    const autreOuverte = sondage.questions.find(
+      (q) => q.liveEtat === "Ouverte" && q.id !== parsed.questionId
+    );
+    if (autreOuverte) {
+      return commandResult(
+        false,
+        "Un autre animateur a une question ouverte ; fermez-la d’abord.",
+        sondage
+      );
+    }
+
+    await tx.sondageQuestion.update({
+      where: { id: parsed.questionId! },
       data: { liveEtat: SondageQuestionLiveEtat.Ouverte },
     });
-    if (opened.count !== 1) {
-      // Déjà ouverte par un concurrent, ou état inattendu.
-      const current = await tx.sondageQuestion.findUnique({
-        where: { id: questionId },
-        select: { liveEtat: true },
-      });
-      if (current?.liveEtat !== SondageQuestionLiveEtat.Ouverte) {
-        throw new ServiceError(
-          "VALIDATION_ERROR",
-          "Impossible d’ouvrir cette question"
-        );
-      }
-    }
-  });
-
-  const refreshed = await loadLiveQuizOrThrow(sondageId);
-  return buildLivePilotSnapshot(refreshed.questions);
+    const refreshed = await loadLiveQuizRows(tx, parsed.sondageId);
+    return commandResult(true, "Question ouverte aux réponses", refreshed);
+  }, opts, "questions");
 }
 
 /**
  * Ferme les réponses de la question ouverte (sans révéler le corrigé).
- * Verrouille la ligne question (`FOR UPDATE`) pour sérialiser avec la soumission.
- *
- * @param _actor - Réservé (ADMIN via actions)
- * @param sondageId - Quiz en direct
- * @param questionId - Question à fermer
- * @param opts - Hooks de test (barrières)
  */
 export async function closeLiveQuestion(
-  _actor: AuthContext | null,
+  actor: AuthContext | null,
   sondageId: string,
   questionId: string,
   opts: LivePilotOpts = {}
-) {
-  const sondage = await loadLiveQuizOrThrow(sondageId);
-  const target = sondage.questions.find((q) => q.id === questionId);
-  if (!target) throw new ServiceError("NOT_FOUND", "Question introuvable");
-  if (target.liveEtat !== "Ouverte") {
-    throw new ServiceError(
-      "VALIDATION_ERROR",
-      "Seule une question ouverte peut être fermée"
-    );
-  }
+): Promise<LivePilotCommandResult> {
+  await assertLivePilotReady(actor);
+  const parsed = IdSchema.parse({ sondageId, questionId });
 
-  await db.$transaction(async (tx) => {
-    await tx.$queryRaw`
-      SELECT id FROM sondage_questions WHERE id = ${questionId} FOR UPDATE
-    `;
-    if (opts.afterQuestionLocked) {
-      await opts.afterQuestionLocked();
+  return withLivePilotLock(parsed.sondageId, async (tx, sondage) => {
+    if (!isSondageModifiable(sondage)) {
+      throw new ServiceError("FORBIDDEN", "Ce quiz est clôturé");
     }
-    const closed = await tx.sondageQuestion.updateMany({
-      where: {
-        id: questionId,
-        liveEtat: SondageQuestionLiveEtat.Ouverte,
-      },
-      data: { liveEtat: SondageQuestionLiveEtat.Fermee },
-    });
-    if (closed.count !== 1) {
+    const target = sondage.questions.find((q) => q.id === parsed.questionId);
+    if (!target) throw new ServiceError("NOT_FOUND", "Question introuvable");
+
+    if (target.liveEtat === "Fermee" || target.liveEtat === "CorrigeRevele") {
+      return commandResult(
+        false,
+        target.liveEtat === "CorrigeRevele"
+          ? "Un autre animateur a déjà révélé le corrigé ; écran actualisé."
+          : "Un autre animateur a déjà fermé les réponses ; écran actualisé.",
+        sondage
+      );
+    }
+    if (target.liveEtat !== "Ouverte") {
       throw new ServiceError(
         "VALIDATION_ERROR",
         "Seule une question ouverte peut être fermée"
       );
     }
-  });
 
-  const refreshed = await loadLiveQuizOrThrow(sondageId);
-  return buildLivePilotSnapshot(refreshed.questions);
+    await tx.sondageQuestion.update({
+      where: { id: parsed.questionId! },
+      data: { liveEtat: SondageQuestionLiveEtat.Fermee },
+    });
+    const refreshed = await loadLiveQuizRows(tx, parsed.sondageId);
+    return commandResult(true, "Réponses fermées", refreshed);
+  }, opts, "question");
 }
 
 /**
  * Révèle le corrigé d'une question fermée (ou déjà révélée = no-op).
  */
 export async function revealLiveQuestionCorrige(
-  _actor: AuthContext | null,
+  actor: AuthContext | null,
   sondageId: string,
-  questionId: string
-) {
-  const sondage = await loadLiveQuizOrThrow(sondageId);
-  const target = sondage.questions.find((q) => q.id === questionId);
-  if (!target) throw new ServiceError("NOT_FOUND", "Question introuvable");
-  if (target.liveEtat === "CorrigeRevele") {
-    return buildLivePilotSnapshot(sondage.questions);
-  }
-  if (target.liveEtat !== "Fermee") {
-    throw new ServiceError(
-      "VALIDATION_ERROR",
-      "Fermez d’abord les réponses avant de révéler le corrigé"
-    );
-  }
+  questionId: string,
+  opts: LivePilotOpts = {}
+): Promise<LivePilotCommandResult> {
+  await assertLivePilotReady(actor);
+  const parsed = IdSchema.parse({ sondageId, questionId });
 
-  await db.sondageQuestion.update({
-    where: { id: questionId },
-    data: { liveEtat: SondageQuestionLiveEtat.CorrigeRevele },
-  });
+  return withLivePilotLock(parsed.sondageId, async (tx, sondage) => {
+    if (!isSondageModifiable(sondage)) {
+      throw new ServiceError("FORBIDDEN", "Ce quiz est clôturé");
+    }
+    const target = sondage.questions.find((q) => q.id === parsed.questionId);
+    if (!target) throw new ServiceError("NOT_FOUND", "Question introuvable");
+    if (target.liveEtat === "CorrigeRevele") {
+      return commandResult(
+        false,
+        "Le corrigé est déjà révélé (état actualisé).",
+        sondage
+      );
+    }
+    if (target.liveEtat !== "Fermee") {
+      throw new ServiceError(
+        "VALIDATION_ERROR",
+        "Fermez d’abord les réponses avant de révéler le corrigé"
+      );
+    }
 
-  const refreshed = await loadLiveQuizOrThrow(sondageId);
-  return buildLivePilotSnapshot(refreshed.questions);
+    await tx.sondageQuestion.update({
+      where: { id: parsed.questionId! },
+      data: { liveEtat: SondageQuestionLiveEtat.CorrigeRevele },
+    });
+    const refreshed = await loadLiveQuizRows(tx, parsed.sondageId);
+    return commandResult(true, "Corrigé révélé", refreshed);
+  }, opts, "question");
 }
 
 /**
@@ -278,35 +544,85 @@ export async function revealLiveQuestionCorrige(
  * N’exige pas la révélation du corrigé (question peut rester Fermee).
  */
 export async function openNextLiveQuestion(
-  _actor: AuthContext | null,
-  sondageId: string
-) {
-  const sondage = await loadLiveQuizOrThrow(sondageId);
-  if (!isSondageModifiable(sondage)) {
-    throw new ServiceError("FORBIDDEN", "Ce quiz est clôturé");
-  }
+  actor: AuthContext | null,
+  sondageId: string,
+  opts: LivePilotOpts = {}
+): Promise<LivePilotCommandResult> {
+  await assertLivePilotReady(actor);
+  const parsed = IdSchema.parse({ sondageId });
 
-  const ouverte = sondage.questions.find((q) => q.liveEtat === "Ouverte");
-  if (ouverte) {
-    throw new ServiceError(
-      "VALIDATION_ERROR",
-      "Fermez d’abord la question ouverte (vous pouvez passer sans révéler le corrigé)"
+  return withLivePilotLock(parsed.sondageId, async (tx, sondage) => {
+    if (!isSondageModifiable(sondage)) {
+      throw new ServiceError("FORBIDDEN", "Ce quiz est clôturé");
+    }
+
+    const ouverte = sondage.questions.find((q) => q.liveEtat === "Ouverte");
+    if (ouverte) {
+      return commandResult(
+        false,
+        "Une question est encore ouverte ; fermez-la avant de passer à la suivante.",
+        sondage
+      );
+    }
+
+    const next = sondage.questions.find((q) => q.liveEtat === "EnAttente");
+    if (!next) {
+      return commandResult(
+        false,
+        "Aucune question suivante en attente ; diffusion terminée ou déjà avancée.",
+        sondage
+      );
+    }
+
+    await tx.sondageQuestion.update({
+      where: { id: next.id },
+      data: { liveEtat: SondageQuestionLiveEtat.Ouverte },
+    });
+    const refreshed = await loadLiveQuizRows(tx, parsed.sondageId);
+    return commandResult(
+      true,
+      formatOpenNextLiveQuestionSuccessMessage(refreshed.questions, next.id),
+      refreshed
     );
-  }
-
-  const next = sondage.questions.find((q) => q.liveEtat === "EnAttente");
-  if (!next) {
-    throw new ServiceError(
-      "VALIDATION_ERROR",
-      "Aucune question suivante en attente"
-    );
-  }
-
-  return openLiveQuestion(_actor, sondageId, next.id);
+  }, opts, "questions");
 }
 
 /**
- * Active le mode En direct sur un quiz (ADMIN). Réinitialise les états live.
+ * Clôture un quiz En direct (périmètre animation). Distinct de la fermeture
+ * d'une question. Ne publie ni corrigé collectif ni résultats.
+ */
+export async function closeLiveQuiz(
+  actor: AuthContext,
+  sondageId: string,
+  opts: LivePilotOpts = {}
+): Promise<LivePilotCommandResult> {
+  await assertLivePilotReady(actor);
+  const parsed = IdSchema.parse({ sondageId });
+
+  return withLivePilotLock(parsed.sondageId, async (tx, sondage) => {
+    if (sondage.status === SondageStatus.Cloture) {
+      return commandResult(
+        false,
+        "Ce quiz est déjà clôturé (état actualisé).",
+        sondage
+      );
+    }
+
+    await tx.sondage.update({
+      where: { id: parsed.sondageId },
+      data: {
+        status: SondageStatus.Cloture,
+        resultatsVisiblesAdherents: false,
+        corrigeVisiblesAdherents: false,
+      },
+    });
+    const refreshed = await loadLiveQuizRows(tx, parsed.sondageId);
+    return commandResult(true, "Quiz clôturé", refreshed);
+  }, opts, "question");
+}
+
+/**
+ * Active le mode En direct sur un quiz (ADMIN via actions). Réinitialise les états live.
  */
 export async function setQuizModeEnDirect(
   sondageId: string,
